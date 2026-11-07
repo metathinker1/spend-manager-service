@@ -366,3 +366,152 @@ def test_failing_rollback_does_not_mask_the_original_error(env, monkeypatch, cap
     with pytest.raises(sqlite3.OperationalError, match="disk I/O error"):
         import_store("Budget", settings)
     assert "ROLLBACK failed after an import error: cannot rollback" in caplog.text
+
+
+# --- Re-import after edits in Spend Manager (2026-11-03-transactions-inline-edit FD §2.8) ---
+
+
+def _edit_conn(settings: Settings) -> sqlite3.Connection:
+    conn = sqlite3.connect(settings.db_path, isolation_level=None)
+    conn.execute("PRAGMA foreign_keys = ON")
+    conn.row_factory = sqlite3.Row
+    return conn
+
+
+def _id(conn: sqlite3.Connection, table: str, uid: str) -> int:
+    return conn.execute(f"SELECT id FROM {table} WHERE moneywell_uid = ?", (uid,)).fetchone()[0]
+
+
+def _full_edit(conn: sqlite3.Connection, transaction_id: int, **changes):
+    from spend_manager.api.models import TransactionEdit
+    from spend_manager.services.transactions_query import load_row
+
+    row = load_row(conn, transaction_id)
+    body = {
+        "expected_version": row.version,
+        "payee": row.payee,
+        "memo": row.memo,
+        "category_id": row.category_id,
+        "tag_ids": [t.id for t in row.tags],
+        "is_split": row.is_split,
+        "splits": [
+            {
+                "id": s.id,
+                "category_id": s.category_id,
+                "memo": s.memo,
+                "amount_cents": s.amount_cents,
+                "tag_ids": [t.id for t in s.tags],
+            }
+            for s in row.splits
+        ],
+    }
+    body.update(changes)
+    return TransactionEdit.model_validate(body)
+
+
+def test_reimport_after_deleting_imported_split(env):
+    from spend_manager.services import edits
+
+    root, settings = env
+    write_store(default_store(), root / "Budget")
+    import_store("Budget", settings)
+    conn = _edit_conn(settings)
+    try:
+        txn = _id(conn, "spend_transaction", "TXN-5")
+        spl2, spl3 = (
+            _id(conn, "transaction_split", "SPL-2"),
+            _id(conn, "transaction_split", "SPL-3"),
+        )
+        edit = _full_edit(
+            conn,
+            txn,
+            splits=[
+                {"id": spl2, "category_id": None, "memo": "fuel", "amount_cents": -90_00},
+                {"id": spl3, "category_id": None, "memo": None, "amount_cents": -10_00},
+            ],
+        )
+        edits.save_transaction(conn, txn, edit)  # deletes SPL-1
+    finally:
+        conn.close()
+
+    summary = import_store("Budget", settings)  # would raise SplitConflictError without FD §2.8
+
+    assert summary.counts["transaction_splits"] == EntityCount(0, 5)
+    assert summary.counts["transaction_split_tags"] == EntityCount(0, 0)
+    assert _query(settings, "SELECT COUNT(*) FROM transaction_split WHERE moneywell_uid = 'SPL-1'")[
+        0
+    ] == (0,)
+
+
+def test_reimport_after_deleting_imported_category(env):
+    from spend_manager.api.models import BulkCategorize
+    from spend_manager.services import catalog, edits
+
+    root, settings = env
+    store = default_store()
+    write_store(store, root / "Budget")
+    import_store("Budget", settings)
+    conn = _edit_conn(settings)
+    try:
+        fuel = _id(conn, "category", "BKT-3")
+        spl2 = _id(conn, "transaction_split", "SPL-2")
+        txn = _id(conn, "spend_transaction", "TXN-5")
+        edits.bulk_categorize(
+            conn,
+            BulkCategorize.model_validate(
+                {
+                    "category_id": None,
+                    "lines": [{"transaction_id": txn, "split_id": spl2, "expected_version": 1}],
+                }
+            ),
+        )
+        catalog.delete_category(conn, fuel)
+    finally:
+        conn.close()
+    add_transaction(store, 20, "TXN-8", ZAMOUNT=-15, ZBUCKET2=3, ZPAYEE="Gas station")
+    add_transaction(store, 21, "TXN-9", ZAMOUNT=-25, ZBUCKET2=3, ZPAYEE="Gas station 2")
+    write_store(store, root / "Budget2")
+
+    summary = import_store("Budget2", settings)
+
+    assert summary.counts["categories"] == EntityCount(0, 3)
+    assert _query(settings, "SELECT COUNT(*) FROM category WHERE moneywell_uid = 'BKT-3'")[0] == (
+        0,
+    )
+    assert _query(
+        settings, "SELECT category_id FROM spend_transaction WHERE moneywell_uid = 'TXN-8'"
+    ) == [(None,)]
+    assert (
+        "category 'Auto: Fuel' was deleted in Spend Manager; 2 new lines imported uncategorized"
+        in (summary.warnings)
+    )
+
+
+def test_reimport_after_tag_rename_and_field_edits(env):
+    from spend_manager.api.models import TagUpdate
+    from spend_manager.services import catalog, edits
+
+    root, settings = env
+    write_store(default_store(), root / "Budget")
+    import_store("Budget", settings)
+    conn = _edit_conn(settings)
+    try:
+        christmas = conn.execute("SELECT id FROM tag WHERE name = 'Christmas'").fetchone()[0]
+        catalog.update_tag(conn, christmas, TagUpdate(name="Holidays"))
+        txn = _id(conn, "spend_transaction", "TXN-2")
+        edits.save_transaction(conn, txn, _full_edit(conn, txn, payee="Edited", memo="mine"))
+    finally:
+        conn.close()
+
+    summary = import_store("Budget", settings)
+
+    # CR-1: the old name comes back as an (empty) tag; nothing fails.
+    assert summary.counts["tags"] == EntityCount(1, 1)
+    assert _query(settings, "SELECT name FROM tag ORDER BY name") == [
+        ("Christmas",),
+        ("Haircut",),
+        ("Holidays",),
+    ]
+    assert _query(
+        settings, "SELECT payee, memo FROM spend_transaction WHERE moneywell_uid = 'TXN-2'"
+    ) == [("Edited", "mine")]
