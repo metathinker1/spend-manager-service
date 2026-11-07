@@ -5,10 +5,11 @@ FastAPI service that imports MoneyWell budget data **directly from MoneyWell's
 accounts, categories (MoneyWell *buckets*), tags, transactions (MoneyWell
 *activities*) and splits.
 
-It also serves the imported data **read-only** to
-[spend-manager-ui](../spend-manager-ui) under `/api` (transaction list,
-expense reports, CSV export, snapshot list). The service is the only process
-that opens the Spend Manager database.
+It also serves the data to [spend-manager-ui](../spend-manager-ui) under
+`/api`: transaction list, expense reports, CSV export and snapshot list, plus
+**edits** of transactions, splits, categories and tags (with history, undo
+and conflict detection) and an on-demand backup. The service is the only
+process that opens the Spend Manager database.
 
 An older endpoint that turns a monthly MoneyWell text export into a CSV is
 still available but **deprecated**.
@@ -17,7 +18,8 @@ Built with [AI-DLC](https://github.com) — see the AI-DLC artifacts (requiremen
 design, plans) in Google Drive under `AI-DLC → spend-manager-service →`
 `2026-09-27-import-moneywell-sqlite` (store import) and
 `2026-09-19-import-moneywell-transactions` (text-export CSV import), and under
-`AI-DLC → spend-manager-ui → 2026-10-31-spend-manager-ui` (read API, v0.3.0).
+`AI-DLC → spend-manager-ui → 2026-10-31-spend-manager-ui` (read API, v0.3.0) and
+`2026-11-03-transactions-inline-edit` (write API and schema v3, v0.4.0).
 
 ## Setup
 
@@ -80,7 +82,8 @@ backup, no new file is written.
 
 Backups are taken automatically **after every successful import**, **when the
 service shuts down** (Ctrl-C), and **before production migrations**, and on
-demand with `spend-manager-db backup`. A failed backup never undoes an import:
+demand with `spend-manager-db backup` or `POST /api/backups` (the UI's
+"Back up now" button). Edits don't trigger a backup on their own. A failed backup never undoes an import:
 the import still returns 201 with `"backup": {"status": "failed"}` and a warning.
 
 Retention: the newest `SPEND_MANAGER_BACKUP_KEEP` backups plus the newest backup
@@ -295,6 +298,64 @@ curl 'http://127.0.0.1:8000/api/reports/category-by-month?range=last12'
 curl -OJ 'http://127.0.0.1:8000/api/transactions/export.csv?q=costco'
 ```
 
+### Write API (for spend-manager-ui)
+
+Writes use a writable connection but, like reads, never create the database
+file and never migrate (in either environment): a database older than the
+code returns `500` and `/health/db` says `schema_outdated`. Each request is
+one SQLite transaction (`BEGIN IMMEDIATE`); any error rolls it back.
+
+| Endpoint | Does |
+|---|---|
+| `PUT /api/transactions/{id}` | save a row: `payee`, `memo`, `category_id`, `tag_ids`, `new_tag_names`, `is_split` and the **complete** split list (`id` = update, no `id` = create, missing = delete), with `expected_version`. Returns `{change_set_id, transaction}` (`change_set_id` null if nothing changed) |
+| `POST /api/lines/categorize` | set one category (or null) on up to 200 lines: `{category_id, lines: [{transaction_id, split_id?, expected_version}]}` |
+| `POST /api/change-sets/{id}/undo` | undo a row save or bulk categorize |
+| `GET /api/transactions/{id}/history` | edit history of a transaction and its splits, newest first |
+| `POST /api/categories`, `PATCH /api/categories/{id}`, `DELETE /api/categories/{id}` | create (`name`, `type`), rename / hide, delete (only when no line uses it) |
+| `GET /api/tags`, `POST /api/tags`, `PATCH /api/tags/{id}`, `DELETE /api/tags/{id}` | list (with `line_count`), create, rename, delete (removes its links) |
+| `POST /api/backups` | back up now: `{status: created\|skipped_unchanged\|failed\|disabled, file, detail}` (a failed backup is reported in the body, still `200`) |
+
+Reads now also return `version`, `updated_at` and `tags` on transactions,
+`tags` on splits, and `line_count` on categories.
+
+**Rules.** Payee ≤ 200 and memo ≤ 500 characters (trimmed, empty = null).
+A split transaction has no category of its own and at least one split; split
+amounts are non-zero signed cents that **sum exactly to the transaction
+amount**. A new split takes the sign of the transaction type (deposit +,
+withdrawal/check −); an existing split keeps its sign (MoneyWell allows a
+refund line inside a withdrawal). An ordinary transaction can be turned into
+a split one, not back. Hidden categories may be assigned. Category names are
+unique per type and tag names unique (both ignoring case). Errors: `400`
+business rule, `404` unknown id, `409` conflict, `422` malformed input, all
+`{"detail": "..."}`.
+
+**Versions and conflicts.** Every transaction has a `version`; any change to
+it, its splits or its tags increases it. Send it back as `expected_version`;
+if someone (another tab) changed the row meanwhile, the save is refused with
+`409` and `transaction_ids`.
+
+**History and undo.** Every change is a *change set* (`row_edit`,
+`bulk_categorize`, `undo`, `category`, `tag`) with one `edit_history` row per
+changed field, split, or tag link (old and new values as JSON). Row saves and
+bulk categorize can be undone once, as long as the affected transactions
+haven't changed since (`409` otherwise); category and tag changes can't.
+
+**Re-import after edits.** Imports never overwrite edits. Deleting a split or
+a category that came from MoneyWell records its MoneyWell id in
+`ignored_moneywell_id`; later imports skip it instead of failing with a split
+conflict or adding the category back (new lines that reference a deleted
+category import uncategorized, with a warning). Tags are matched by name and
+are **not** protected: a tag renamed or deleted in Spend Manager comes back
+(empty) if MoneyWell still has it.
+
+```bash
+curl -X PUT http://127.0.0.1:8000/api/transactions/42 -H 'Content-Type: application/json' \
+  -d '{"expected_version": 1, "payee": "COSTCO", "memo": null, "category_id": 12,
+       "tag_ids": [], "is_split": false, "splits": []}'
+curl -X POST http://127.0.0.1:8000/api/change-sets/7/undo
+curl -X POST http://127.0.0.1:8000/api/backups
+```
+
 ### `GET /health`
 
 Returns `{"status": "ok", "env": "development"}`.
@@ -308,11 +369,24 @@ name), `schema_version`, `required_schema_version`, `last_backup_at` and
 
 ## Spend Manager database
 
-Schema version 2 (`src/spend_manager/db/schema.py`), created or upgraded automatically on
-first import and tracked in `schema_version`; later changes are added as new
+Schema version 3 (`src/spend_manager/db/schema.py`), created or upgraded automatically on
+the first import in development and tracked in `schema_version`; later changes are added as new
 migrations. Tables: `account`, `category`, `tag`, `spend_transaction`,
 `transaction_split`, `transaction_tag`, `transaction_split_tag`,
-`import_metadata` (bound MoneyWell budget id, first/last import time).
+`import_metadata` (bound MoneyWell budget id, first/last import time), and
+since v3 `change_set`, `edit_history` and `ignored_moneywell_id`
+(`spend_transaction.version` / `updated_at`, `transaction_split.updated_at`).
+
+**Upgrading to v3 (v0.4.0).** The service never migrates by itself, and reads
+and writes refuse a v2 database. With the service stopped:
+
+```bash
+uv run spend-manager-db migrate --env production   # backs up first, asks to confirm
+uv run spend-manager-db status --env production    # schema 3 of 3
+uv run spend-manager-db migrate                     # development database
+```
+Then start the service and check `GET /health/db` (`"status": "ok"`). Existing
+rows get `version = 1`; nothing else changes.
 
 Every table has its own `id INTEGER PRIMARY KEY`; imported rows also carry
 `moneywell_uid` (nullable, unique) so rows created later in the UI can coexist.
@@ -367,6 +441,8 @@ Tests never use real financial data from the repo:
 - `tests/moneywell_fixture.py` builds a small synthetic, Core-Data-shaped
   MoneyWell store (optionally with all data only in the WAL) for the store
   import tests; `tests/fixtures/synthetic_202501.txt` is a synthetic text export.
+- `tests/read_fixture.py` / `tests/write_fixture.py` build small synthetic
+  Spend Manager databases for the read and write API tests.
 - `tests/test_real_moneywell_store.py` imports the **newest**
   `SampleData_YYYYMMDD` snapshot under `MONEYWELL_STORE_ROOT` into a temporary
   database, checks counts derived from the snapshot itself, and — when a
@@ -376,8 +452,9 @@ Tests never use real financial data from the repo:
 
 ## Out of scope
 
-Editing data through the API (the first UI release is read-only), income
-reports, payee rules or automatic categorization, tags in the read API,
-bucket groups, multiple budgets per database, updating or deleting imported
+Creating or deleting transactions, editing date / account / type / amount
+of a transaction, turning a split transaction back into an ordinary one,
+undo of category and tag changes, income reports, payee rules or automatic
+categorization, bucket groups, multiple budgets per database, updating or deleting imported
 records via re-import, authentication, Docker/deployment, a cloud-hosted
 database, encrypted or scheduled backups.
