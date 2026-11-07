@@ -17,6 +17,9 @@ from spend_manager.exceptions import DatabaseMissingError, SchemaVersionError
 
 EXPECTED_TABLES = {
     "schema_version",
+    "change_set",
+    "edit_history",
+    "ignored_moneywell_id",
     "import_metadata",
     "account",
     "category",
@@ -145,7 +148,7 @@ def test_migration_applied_concurrently_is_not_reapplied(tmp_path, monkeypatch):
         conn.close()
 
 
-def test_v1_database_is_upgraded_to_v2(tmp_path, monkeypatch):
+def test_v1_database_is_upgraded_to_latest(tmp_path, monkeypatch):
     from spend_manager.db import schema
 
     conn = open_db(tmp_path / "v1.db")
@@ -155,7 +158,7 @@ def test_v1_database_is_upgraded_to_v2(tmp_path, monkeypatch):
         conn.execute("INSERT INTO account (id, name, type) VALUES (1, 'Checking', 'checking')")
         monkeypatch.undo()
 
-        assert ensure_schema(conn) == 2
+        assert ensure_schema(conn) == MIGRATIONS[-1][0]
         assert conn.execute("SELECT name FROM account").fetchall() == [("Checking",)]
         views = conn.execute("SELECT name FROM sqlite_master WHERE type = 'view'").fetchall()
         assert views == [("category_line",)]
@@ -292,5 +295,63 @@ def test_open_read_db_is_read_only_with_named_rows(tmp_path):
         assert row["version"] == MIGRATIONS[-1][0]
         with pytest.raises(sqlite3.OperationalError, match="readonly"):
             conn.execute("INSERT INTO tag (name) VALUES ('x')")
+    finally:
+        conn.close()
+
+
+def test_v2_database_is_upgraded_to_v3(tmp_path, monkeypatch):
+    from spend_manager.db import schema
+
+    conn = open_db(tmp_path / "v2.db")
+    try:
+        monkeypatch.setattr(schema, "MIGRATIONS", schema.MIGRATIONS[:2])
+        assert ensure_schema(conn) == 2
+        conn.execute("INSERT INTO account (id, name, type) VALUES (1, 'Checking', 'checking')")
+        conn.execute(
+            "INSERT INTO spend_transaction (id, account_id, date, type, amount_cents)"
+            " VALUES (1, 1, '2026-01-01', 'withdrawal', -100)"
+        )
+        conn.execute(
+            "INSERT INTO transaction_split (id, spend_transaction_id, amount_cents)"
+            " VALUES (1, 1, -100)"
+        )
+        monkeypatch.undo()
+
+        assert ensure_schema(conn) == 3
+        assert conn.execute("SELECT version, updated_at FROM spend_transaction").fetchall() == [
+            (1, None)
+        ]
+        assert conn.execute("SELECT updated_at FROM transaction_split").fetchall() == [(None,)]
+        assert ensure_schema(conn) == 3  # idempotent
+    finally:
+        conn.close()
+
+
+def test_v3_constraints(conn):
+    ensure_schema(conn)
+    with pytest.raises(sqlite3.IntegrityError):
+        conn.execute("INSERT INTO change_set (kind, created_at) VALUES ('bogus', 'x')")
+    with pytest.raises(sqlite3.IntegrityError):
+        conn.execute(
+            "INSERT INTO ignored_moneywell_id (entity, moneywell_uid, ignored_at)"
+            " VALUES ('tag', 'x', 'y')"
+        )
+    conn.execute("INSERT INTO ignored_moneywell_id VALUES ('category', 'U', 'now')")
+    with pytest.raises(sqlite3.IntegrityError):
+        conn.execute("INSERT INTO ignored_moneywell_id VALUES ('category', 'U', 'later')")
+
+
+def test_production_refuses_v2(tmp_path, monkeypatch):
+    from spend_manager.db import schema
+    from spend_manager.db.schema import require_current_schema
+    from spend_manager.exceptions import SchemaOutdatedError
+
+    conn = open_db(tmp_path / "v2.db")
+    try:
+        monkeypatch.setattr(schema, "MIGRATIONS", schema.MIGRATIONS[:2])
+        ensure_schema(conn)
+        monkeypatch.undo()
+        with pytest.raises(SchemaOutdatedError, match="production schema is v2, code requires v3"):
+            require_current_schema(conn)
     finally:
         conn.close()
