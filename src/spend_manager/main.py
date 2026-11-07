@@ -1,7 +1,8 @@
 """FastAPI application entry point.
 
-Registers the health, import and read-API (``/api``, 2026-10-31-spend-manager-ui)
-routers, the exception handlers that
+Registers the health, import, read-API (``/api``, 2026-10-31-spend-manager-ui)
+and write-API (2026-11-03-transactions-inline-edit) routers, the exception
+handlers that
 translate domain exceptions into HTTP responses (Functional Design §4, Error
 Model), and the lifespan (2026-10-17-sqlite-cloud-production-db FD v2 §1.11):
 validate settings, hold the shared run lock, log a startup banner, and take a
@@ -18,6 +19,9 @@ from contextlib import asynccontextmanager
 from fastapi import FastAPI, Request
 from fastapi.responses import JSONResponse
 
+from spend_manager.api.backups import router as backups_router
+from spend_manager.api.catalog import router as catalog_router
+from spend_manager.api.edits import router as edits_router
 from spend_manager.api.health import router as health_router
 from spend_manager.api.imports import router as imports_router
 from spend_manager.api.moneywell_store import router as moneywell_store_router
@@ -30,10 +34,13 @@ from spend_manager.db.backup import RunLock, create_backup
 from spend_manager.exceptions import (
     BackupError,
     DatabaseSetupError,
+    EditValidationError,
     ImportRejectedError,
+    NotFoundError,
     ParseError,
     SourceFileNotFoundError,
     SourceNotFoundError,
+    VersionConflictError,
 )
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
@@ -82,10 +89,11 @@ app = FastAPI(
     title="Spend Manager Service",
     description=(
         "Imports MoneyWell data into the Spend Manager database and serves it "
-        "read-only to spend-manager-ui under /api. "
+        "to spend-manager-ui under /api: reads, reports and edits of transactions, "
+        "splits, categories and tags. "
         "(The monthly text-export → CSV import is deprecated.)"
     ),
-    version="0.3.0",
+    version="0.4.0",
     lifespan=lifespan,
 )
 app.include_router(health_router)
@@ -95,6 +103,9 @@ app.include_router(reference_router)
 app.include_router(transactions_router)
 app.include_router(reports_router)
 app.include_router(snapshots_router)
+app.include_router(edits_router)
+app.include_router(catalog_router)
+app.include_router(backups_router)
 
 
 @app.exception_handler(SourceFileNotFoundError)
@@ -116,6 +127,24 @@ def handle_source_not_found(request: Request, exc: SourceNotFoundError) -> JSONR
 def handle_import_rejected(request: Request, exc: ImportRejectedError) -> JSONResponse:
     logger.warning("MoneyWell store import rejected: %s", exc)
     return JSONResponse(status_code=400, content={"detail": str(exc)})
+
+
+@app.exception_handler(EditValidationError)
+def handle_edit_validation(request: Request, exc: EditValidationError) -> JSONResponse:
+    return JSONResponse(status_code=400, content={"detail": str(exc)})
+
+
+@app.exception_handler(NotFoundError)
+def handle_not_found(request: Request, exc: NotFoundError) -> JSONResponse:
+    return JSONResponse(status_code=404, content={"detail": str(exc)})
+
+
+@app.exception_handler(VersionConflictError)
+def handle_version_conflict(request: Request, exc: VersionConflictError) -> JSONResponse:
+    return JSONResponse(
+        status_code=409,
+        content={"detail": str(exc), "transaction_ids": exc.transaction_ids},
+    )
 
 
 @app.exception_handler(DatabaseSetupError)

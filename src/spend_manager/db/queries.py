@@ -114,6 +114,7 @@ def load_transactions(conn: sqlite3.Connection, ids: Sequence[int]) -> list[sqli
     sql = f"""
         SELECT t.id, t.date, t.account_id, a.name AS account_name, t.type, t.payee, t.memo,
                t.amount_cents, t.category_id, c.name AS category_name, t.is_split,
+               t.version, t.updated_at,
                (CASE WHEN t.is_split = 0 AND lower(c.name) = 'transfer' THEN 1 ELSE 0 END)
                    AS is_transfer
         FROM spend_transaction t
@@ -195,6 +196,39 @@ def spending_rows(
     return conn.execute(sql, params).fetchall()
 
 
+def load_tags(
+    conn: sqlite3.Connection, transaction_ids: Sequence[int]
+) -> tuple[list[sqlite3.Row], list[sqlite3.Row]]:
+    """Tag refs of the given transactions and of their splits, ordered by tag name.
+
+    Returns ``(transaction_tags, split_tags)``; rows carry ``owner_id``, ``id``, ``name``.
+    """
+    if not transaction_ids:
+        return [], []
+    marks = _placeholders(transaction_ids)
+    transaction_tags = conn.execute(
+        f"""
+        SELECT tt.spend_transaction_id AS owner_id, g.id, g.name
+        FROM transaction_tag tt JOIN tag g ON g.id = tt.tag_id
+        WHERE tt.spend_transaction_id IN ({marks})
+        ORDER BY lower(g.name), g.id
+        """,
+        list(transaction_ids),
+    ).fetchall()
+    split_tags = conn.execute(
+        f"""
+        SELECT st.transaction_split_id AS owner_id, g.id, g.name
+        FROM transaction_split_tag st
+        JOIN tag g ON g.id = st.tag_id
+        JOIN transaction_split s ON s.id = st.transaction_split_id
+        WHERE s.spend_transaction_id IN ({marks})
+        ORDER BY lower(g.name), g.id
+        """,
+        list(transaction_ids),
+    ).fetchall()
+    return transaction_tags, split_tags
+
+
 def list_accounts(conn: sqlite3.Connection) -> list[sqlite3.Row]:
     return conn.execute(
         "SELECT id, name, type, is_hidden FROM account ORDER BY sequence, name, id"
@@ -202,8 +236,45 @@ def list_accounts(conn: sqlite3.Connection) -> list[sqlite3.Row]:
 
 
 def list_categories(conn: sqlite3.Connection) -> list[sqlite3.Row]:
+    """All categories with ``line_count`` (lines of ``category_line`` using each)."""
     return conn.execute(
-        "SELECT id, name, type, is_hidden FROM category ORDER BY type, sequence, name, id"
+        """
+        SELECT c.id, c.name, c.type, c.is_hidden, COALESCE(u.n, 0) AS line_count
+        FROM category c
+        LEFT JOIN (SELECT category_id, COUNT(*) AS n FROM category_line
+                   WHERE category_id IS NOT NULL GROUP BY category_id) u
+               ON u.category_id = c.id
+        ORDER BY c.type, c.sequence, c.name, c.id
+        """
+    ).fetchall()
+
+
+def get_category_row(conn: sqlite3.Connection, category_id: int) -> sqlite3.Row | None:
+    """One category in the shape of ``list_categories``."""
+    return conn.execute(
+        """
+        SELECT c.id, c.name, c.type, c.is_hidden,
+               (SELECT COUNT(*) FROM category_line l WHERE l.category_id = c.id) AS line_count
+        FROM category c WHERE c.id = ?
+        """,
+        (category_id,),
+    ).fetchone()
+
+
+def list_tags(conn: sqlite3.Connection, tag_id: int | None = None) -> list[sqlite3.Row]:
+    """All tags (or one) with ``line_count`` (transaction links + split links), by name."""
+    where = "WHERE g.id = ?" if tag_id is not None else ""
+    params = [tag_id] if tag_id is not None else []
+    return conn.execute(
+        f"""
+        SELECT g.id, g.name,
+               (SELECT COUNT(*) FROM transaction_tag tt WHERE tt.tag_id = g.id)
+             + (SELECT COUNT(*) FROM transaction_split_tag st WHERE st.tag_id = g.id)
+               AS line_count
+        FROM tag g {where}
+        ORDER BY lower(g.name), g.id
+        """,
+        params,
     ).fetchall()
 
 

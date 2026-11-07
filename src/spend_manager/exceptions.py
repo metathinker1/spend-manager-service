@@ -10,6 +10,8 @@ Error Model):
   ``SchemaOutdatedError``, ``ConfigurationError``) -> 500.
 - Backups / restore (CLI and post-import): ``BackupError``, ``RestoreError``,
   ``DatabaseInUseError`` — never mapped to an HTTP error for a committed import.
+- Write API (2026-11-03-transactions-inline-edit): ``EditValidationError`` ->
+  400, ``NotFoundError`` -> 404, ``VersionConflictError`` -> 409.
 """
 
 from __future__ import annotations
@@ -140,3 +142,22 @@ class RestoreError(Exception):
 
 class DatabaseInUseError(Exception):
     """The database is in use (service running or restore in progress)."""
+
+
+# --- Write API ---------------------------------------------------------------
+
+
+class EditValidationError(Exception):
+    """An edit breaks a business rule (400); nothing was written."""
+
+
+class NotFoundError(Exception):
+    """The transaction, split, change set, category or tag does not exist (404)."""
+
+
+class VersionConflictError(Exception):
+    """A row changed since the client read it, or an undo is no longer possible (409)."""
+
+    def __init__(self, message: str, transaction_ids: list[int] | None = None) -> None:
+        super().__init__(message)
+        self.transaction_ids = transaction_ids or []
