@@ -275,8 +275,9 @@ summary of its drill-down list are always equal. Invalid parameters → `422`.
 
 **Transfers.** A line is a transfer when its category is named `Transfer`
 (any letter case). Transfer lines are hidden from the list unless
-`include_transfers=true` and are always excluded from the reports. Nothing is
-stored — rename the category in MoneyWell and re-import to change it.
+`include_transfers=true` and are always excluded from the reports. No flag is
+stored: rename a category to or from `Transfer` (Categories & Tags page in
+spend-manager-ui, or `PATCH /api/categories/{id}`) to change it.
 
 **Reports.** Spending = −sum of line amounts over expense-category and
 uncategorized lines (income categories and transfers excluded), so refunds
