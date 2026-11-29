@@ -73,6 +73,9 @@ def test_transaction_fields(conn):
         "is_split": False,
         "is_transfer": False,
         "matches": True,
+        "version": 1,
+        "updated_at": None,
+        "tags": [],
         "splits": [],
     }
 

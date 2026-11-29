@@ -8,6 +8,11 @@ Re-imports are insert-only (FR-9): rows already present (by MoneyWell unique
 id, or name for tags) are skipped, never updated or deleted, because the
 Spend Manager database is the system of record after the first import.
 
+Rows deleted in Spend Manager (2026-11-03-transactions-inline-edit FD §2.8):
+MoneyWell splits and categories whose uid is in ``ignored_moneywell_id`` are
+skipped — never inserted and never treated as a split conflict. New lines that
+reference an ignored category import uncategorized, with a warning.
+
 Environments (2026-10-17-sqlite-cloud-production-db FD v2 §1.7): in
 production the service never runs DDL — it only checks the schema version;
 after every successful import a backup is taken (§1.3). A backup failure
@@ -23,6 +28,7 @@ from typing import Literal
 
 from spend_manager.config import Settings
 from spend_manager.db import repository as repo
+from spend_manager.db import writes
 from spend_manager.db.backup import create_backup
 from spend_manager.db.schema import (
     ensure_schema,
@@ -71,6 +77,7 @@ def import_store(budget_folder: str, settings: Settings) -> ImportSummary:
         snapshot = read_store(store_path)
     converted = validate_snapshot(snapshot)
 
+    warnings = list(converted.warnings)
     conn = open_db(settings.db_path)
     try:
         if settings.is_production:
@@ -80,7 +87,7 @@ def import_store(budget_folder: str, settings: Settings) -> ImportSummary:
         conn.execute("BEGIN IMMEDIATE")
         try:
             _check_budget(conn, converted.budget_id)
-            counts = _write(conn, converted)
+            counts = _write(conn, converted, warnings)
             repo.record_import(conn, converted.budget_id, utc_now_iso())
             conn.execute("COMMIT")
         except BaseException:
@@ -89,7 +96,6 @@ def import_store(budget_folder: str, settings: Settings) -> ImportSummary:
     finally:
         conn.close()
 
-    warnings = list(converted.warnings)
     backup = _backup_after_import(settings, warnings)
 
     logger.info(
@@ -98,7 +104,9 @@ def import_store(budget_folder: str, settings: Settings) -> ImportSummary:
         budget_folder,
         ", ".join(f"{k} +{v.inserted}/={v.skipped_existing}" for k, v in counts.items()),
     )
-    for warning in converted.warnings:
+    for warning in warnings:
+        if warning.startswith("backup failed"):
+            continue  # already logged with its traceback
         logger.warning("MoneyWell import: %s", warning)
     return ImportSummary(converted.budget_id, counts, warnings, backup)
 
@@ -140,10 +148,19 @@ def _count(inserted: int, total: int) -> EntityCount:
     return EntityCount(inserted=inserted, skipped_existing=total - inserted)
 
 
-def _write(conn: sqlite3.Connection, data: ConvertedSnapshot) -> dict[str, EntityCount]:
-    """Insert new rows in FK order; return per-entity counts (FD §1.4 / §1.5)."""
+def _write(
+    conn: sqlite3.Connection, data: ConvertedSnapshot, warnings: list[str]
+) -> dict[str, EntityCount]:
+    """Insert new rows in FK order; return per-entity counts (FD §1.4 / §1.5).
+
+    Appends a warning per ignored category that new lines still reference.
+    """
     existing_txns = repo.existing_uids(conn, "spend_transaction")
-    existing_splits = repo.existing_uids(conn, "transaction_split")
+    ignored_splits = writes.ignored_uids(conn, "transaction_split")
+    ignored_categories = writes.ignored_uids(conn, "category")
+    # Splits deleted in Spend Manager count as existing: skipped, never a conflict.
+    existing_splits: dict[str, int | None] = dict(repo.existing_uids(conn, "transaction_split"))
+    existing_splits.update(dict.fromkeys(ignored_splits - existing_splits.keys()))
 
     # FR-10: a new split cannot be attached to a transaction imported earlier.
     conflicts = [
@@ -163,7 +180,9 @@ def _write(conn: sqlite3.Connection, data: ConvertedSnapshot) -> dict[str, Entit
     account_ids = repo.existing_uids(conn, "account")
 
     existing = repo.existing_uids(conn, "category")
-    new_categories = [c for c in data.categories if c.uid not in existing]
+    new_categories = [
+        c for c in data.categories if c.uid not in existing and c.uid not in ignored_categories
+    ]
     repo.insert_categories(conn, new_categories)
     counts["categories"] = _count(len(new_categories), len(data.categories))
     category_ids = repo.existing_uids(conn, "category")
@@ -174,8 +193,16 @@ def _write(conn: sqlite3.Connection, data: ConvertedSnapshot) -> dict[str, Entit
     counts["tags"] = _count(len(new_tags), len(data.tag_names))
     tag_ids = repo.existing_tags(conn)
 
+    ignored_names = {c.uid: c.name for c in data.categories if c.uid in ignored_categories}
+    ignored_use: dict[str, int] = {}
+
     def category_id(uid: str | None) -> int | None:
-        return category_ids[uid] if uid is not None else None
+        if uid is None:
+            return None
+        if uid in ignored_names:
+            ignored_use[uid] = ignored_use.get(uid, 0) + 1
+            return None
+        return category_ids[uid]
 
     new_txns = [t for t in data.transactions if t.uid not in existing_txns]
     repo.insert_transactions(
@@ -215,6 +242,11 @@ def _write(conn: sqlite3.Connection, data: ConvertedSnapshot) -> dict[str, Entit
     )
     counts["transaction_splits"] = _count(len(new_splits), len(data.splits))
     split_ids = repo.existing_uids(conn, "transaction_split")
+    for uid, n in ignored_use.items():
+        warnings.append(
+            f"category '{ignored_names[uid]}' was deleted in Spend Manager; "
+            f"{n} new line{'' if n == 1 else 's'} imported uncategorized"
+        )
 
     # C2: tag links only for rows inserted in this run.
     new_txn_uids = {t.uid for t in new_txns}
@@ -230,7 +262,9 @@ def _write(conn: sqlite3.Connection, data: ConvertedSnapshot) -> dict[str, Entit
         (split_ids[uid], tag_ids[name]) for uid, name in data.split_tags if uid in new_split_uids
     }
     repo.insert_split_tags(conn, sorted(split_links))
-    all_split_links = {(split_ids[uid], tag_ids[name]) for uid, name in data.split_tags}
+    all_split_links = {
+        (split_ids[uid], tag_ids[name]) for uid, name in data.split_tags if uid in split_ids
+    }
     counts["transaction_split_tags"] = _count(len(split_links), len(all_split_links))
 
     return counts

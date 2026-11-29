@@ -1,4 +1,4 @@
-"""Request and response models of the read API (Application Design → Component Methods).
+"""Request and response models of the read and write API (Application Design → Component Methods).
 
 Money is always integer cents (``*_cents``), dates are ISO ``YYYY-MM-DD`` and
 months ``YYYY-MM``. The filter models are FastAPI query-parameter models, so
@@ -9,9 +9,9 @@ their field names are the query parameter names (``account_id`` and
 from __future__ import annotations
 
 import datetime as dt
-from typing import Literal
+from typing import Annotated, Any, Literal
 
-from pydantic import BaseModel, Field, field_validator, model_validator
+from pydantic import AfterValidator, BaseModel, Field, field_validator, model_validator
 
 from spend_manager.db.queries import LineFilter
 
@@ -79,6 +79,11 @@ class TransactionFilter(LineFilterParams):
     page_size: int = Field(default=50, ge=1, le=200)
 
 
+class TagRef(BaseModel):
+    id: int
+    name: str
+
+
 class SplitRow(BaseModel):
     id: int
     category_id: int | None
@@ -87,6 +92,7 @@ class SplitRow(BaseModel):
     amount_cents: int
     is_transfer: bool
     matches: bool = Field(description="This split line matches the filter.")
+    tags: list[TagRef] = Field(default_factory=list)
 
 
 class TransactionRow(BaseModel):
@@ -103,6 +109,9 @@ class TransactionRow(BaseModel):
     is_split: bool
     is_transfer: bool
     matches: bool
+    version: int = Field(description="Send back as expected_version when saving an edit.")
+    updated_at: str | None = Field(description="Last edit in Spend Manager (UTC), null if never.")
+    tags: list[TagRef] = Field(default_factory=list)
     splits: list[SplitRow]
 
 
@@ -163,9 +172,161 @@ class Category(BaseModel):
     name: str
     type: Literal["income", "expense"]
     is_hidden: bool
+    line_count: int = Field(description="Lines (non-split transactions and splits) using it.")
 
 
 class Snapshot(BaseModel):
     name: str = Field(description="Folder or .zip name directly under MONEYWELL_STORE_ROOT.")
     kind: Literal["folder", "zip"]
     snapshot_date: dt.date | None
+
+
+# --- Write API (2026-11-03-transactions-inline-edit unit 1 FD §1.3) -----------------
+
+MAX_PAYEE_LENGTH = 200
+MAX_MEMO_LENGTH = 500
+MAX_CATEGORY_NAME_LENGTH = 100
+MAX_TAG_NAME_LENGTH = 50
+MAX_AMOUNT_CENTS = 10_000_000_000
+MAX_SPLITS = 50
+MAX_TAGS_PER_LINE = 20
+MAX_BULK_LINES = 200
+
+
+def _optional_text(max_length: int):
+    def check(value: str | None) -> str | None:
+        if value is None:
+            return None
+        value = value.strip()
+        if len(value) > max_length:
+            raise ValueError(f"must be at most {max_length} characters")
+        return value or None
+
+    return AfterValidator(check)
+
+
+def _name(max_length: int):
+    def check(value: str) -> str:
+        value = value.strip()
+        if not value:
+            raise ValueError("must not be empty")
+        if len(value) > max_length:
+            raise ValueError(f"must be at most {max_length} characters")
+        return value
+
+    return AfterValidator(check)
+
+
+def _amount(value: int) -> int:
+    if value == 0:
+        raise ValueError("must not be zero")
+    if abs(value) > MAX_AMOUNT_CENTS:
+        raise ValueError(f"must be at most {MAX_AMOUNT_CENTS} cents in size")
+    return value
+
+
+Payee = Annotated[str | None, _optional_text(MAX_PAYEE_LENGTH)]
+Memo = Annotated[str | None, _optional_text(MAX_MEMO_LENGTH)]
+CategoryName = Annotated[str, _name(MAX_CATEGORY_NAME_LENGTH)]
+TagName = Annotated[str, _name(MAX_TAG_NAME_LENGTH)]
+AmountCents = Annotated[int, AfterValidator(_amount)]
+TagIds = Annotated[list[int], Field(max_length=MAX_TAGS_PER_LINE)]
+NewTagNames = Annotated[list[TagName], Field(max_length=MAX_TAGS_PER_LINE)]
+
+
+class SplitEdit(BaseModel):
+    """One split line of a row save; ``id`` null creates a split."""
+
+    id: int | None = None
+    category_id: int | None
+    memo: Memo
+    amount_cents: AmountCents = Field(
+        description="Signed cents; the sign must match the transaction type."
+    )
+    tag_ids: TagIds = Field(default_factory=list)
+    new_tag_names: NewTagNames = Field(default_factory=list)
+
+
+class TransactionEdit(BaseModel):
+    """The full editable state of a transaction row (PUT semantics).
+
+    Splits with an ``id`` are updated, splits without one are created, and
+    existing splits missing from the list are deleted.
+    """
+
+    expected_version: int = Field(ge=1)
+    payee: Payee
+    memo: Memo
+    category_id: int | None = Field(description="Must be null when is_split is true.")
+    tag_ids: TagIds
+    new_tag_names: NewTagNames = Field(default_factory=list)
+    is_split: bool
+    splits: list[SplitEdit] = Field(default_factory=list, max_length=MAX_SPLITS)
+
+
+class SaveResult(BaseModel):
+    change_set_id: int | None = Field(description="null when nothing changed.")
+    transaction: TransactionRow
+
+
+class BulkLine(BaseModel):
+    transaction_id: int
+    split_id: int | None = None
+    expected_version: int = Field(ge=1)
+
+
+class BulkCategorize(BaseModel):
+    category_id: int | None = Field(description="null = Uncategorized.")
+    lines: list[BulkLine] = Field(min_length=1, max_length=MAX_BULK_LINES)
+
+
+class BulkResult(BaseModel):
+    change_set_id: int | None
+    updated_lines: int
+
+
+class UndoResult(BaseModel):
+    change_set_id: int = Field(description="The change set recording the undo.")
+    transaction_ids: list[int]
+
+
+class HistoryEntry(BaseModel):
+    change_set_id: int
+    at: str
+    kind: Literal["row_edit", "bulk_categorize", "undo", "category", "tag"]
+    entity: Literal["transaction", "split", "transaction_tag", "split_tag", "category", "tag"]
+    entity_id: int
+    action: Literal["update", "insert", "delete"]
+    field: str | None
+    old_value: Any = None
+    new_value: Any = None
+
+
+class CategoryCreate(BaseModel):
+    name: CategoryName
+    type: Literal["income", "expense"]
+
+
+class CategoryUpdate(BaseModel):
+    name: CategoryName | None = None
+    is_hidden: bool | None = None
+
+
+class Tag(BaseModel):
+    id: int
+    name: str
+    line_count: int
+
+
+class TagCreate(BaseModel):
+    name: TagName
+
+
+class TagUpdate(BaseModel):
+    name: TagName
+
+
+class BackupNowResult(BaseModel):
+    status: Literal["created", "skipped_unchanged", "failed", "disabled"]
+    file: str | None = None
+    detail: str | None = None

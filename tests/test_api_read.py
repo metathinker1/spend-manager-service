@@ -280,14 +280,14 @@ def test_outdated_schema_is_500(make_client, tmp_path, url, caplog):
     db_path = tmp_path / "old.db"
     conn = open_db(db_path)
     ensure_schema(conn)
-    conn.execute("DELETE FROM schema_version WHERE version = 2")
+    conn.execute("DELETE FROM schema_version WHERE version = 3")
     conn.close()
     client, _ = make_client(db_path)
 
     response = client.get(url)
 
     assert response.status_code == 500
-    assert "code requires v2" in caplog.text
+    assert "code requires v3" in caplog.text
 
 
 def test_newer_schema_is_500(make_client, tmp_path):
@@ -322,7 +322,7 @@ def test_reads_never_write(client, tmp_path):
 def test_openapi_exposes_read_models(client):
     spec = client.get("/openapi.json").json()
 
-    assert spec["info"]["version"] == "0.3.0"
+    assert spec["info"]["version"] == "0.4.0"
     schemas = spec["components"]["schemas"]
     for name in (
         "TransactionPage",

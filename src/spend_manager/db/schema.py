@@ -1,7 +1,9 @@
 """Spend Manager SQLite schema, migrations, and connection setup.
 
-See Functional Design §2.2 (schema v1), §2.3 (schema management) and CR-1
-(schema v2: ``category_line`` reporting view).
+See Functional Design §2.2 (schema v1), §2.3 (schema management), CR-1
+(schema v2: ``category_line`` reporting view) and
+2026-11-03-transactions-inline-edit unit 1 FD §1.1 (schema v3: edit versions,
+change sets, edit history, ignored MoneyWell ids).
 Migrations are plain DDL scripts applied in order; the applied version is
 recorded in ``schema_version`` so later features (e.g. bucket groups as
 ``category_group``) can be added as new migrations (NFR-9).
@@ -132,7 +134,51 @@ FROM transaction_split s
 JOIN spend_transaction t ON t.id = s.spend_transaction_id
 """
 
-MIGRATIONS: list[tuple[int, str]] = [(1, V1_DDL), (2, V2_DDL)]
+# v3: editing from spend-manager-ui (2026-11-03-transactions-inline-edit FD
+# §1.1). ``version`` is the optimistic-concurrency token of a transaction (a
+# change to any of its splits or tags bumps it). Every edit is a
+# ``change_set`` with one ``edit_history`` row per change (JSON values), which
+# is also what undo replays. ``ignored_moneywell_id`` holds MoneyWell ids of
+# splits and categories deleted in Spend Manager; the importer skips them.
+V3_DDL = """
+ALTER TABLE spend_transaction ADD COLUMN version INTEGER NOT NULL DEFAULT 1;
+ALTER TABLE spend_transaction ADD COLUMN updated_at TEXT;
+ALTER TABLE transaction_split ADD COLUMN updated_at TEXT;
+
+CREATE TABLE change_set (
+    id                       INTEGER PRIMARY KEY,
+    kind                     TEXT NOT NULL CHECK (kind IN
+                               ('row_edit', 'bulk_categorize', 'undo', 'category', 'tag')),
+    created_at               TEXT NOT NULL,
+    undoes_change_set_id     INTEGER REFERENCES change_set (id),
+    undone_by_change_set_id  INTEGER REFERENCES change_set (id)
+);
+
+CREATE TABLE edit_history (
+    id                    INTEGER PRIMARY KEY,
+    change_set_id         INTEGER NOT NULL REFERENCES change_set (id),
+    spend_transaction_id  INTEGER,
+    entity                TEXT NOT NULL CHECK (entity IN
+                            ('transaction', 'split', 'transaction_tag', 'split_tag',
+                             'category', 'tag')),
+    entity_id             INTEGER NOT NULL,
+    action                TEXT NOT NULL CHECK (action IN ('update', 'insert', 'delete')),
+    field                 TEXT,
+    old_value             TEXT,
+    new_value             TEXT
+);
+CREATE INDEX ix_edit_history_change_set  ON edit_history (change_set_id);
+CREATE INDEX ix_edit_history_transaction ON edit_history (spend_transaction_id);
+
+CREATE TABLE ignored_moneywell_id (
+    entity         TEXT NOT NULL CHECK (entity IN ('transaction_split', 'category')),
+    moneywell_uid  TEXT NOT NULL,
+    ignored_at     TEXT NOT NULL,
+    PRIMARY KEY (entity, moneywell_uid)
+)
+"""
+
+MIGRATIONS: list[tuple[int, str]] = [(1, V1_DDL), (2, V2_DDL), (3, V3_DDL)]
 
 _SCHEMA_VERSION_DDL = """
 CREATE TABLE IF NOT EXISTS schema_version (
