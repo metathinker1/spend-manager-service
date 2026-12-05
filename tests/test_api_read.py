@@ -177,9 +177,30 @@ def test_spending_by_category_month(client):
     assert body["total_cents"] == 3500
 
 
+def test_spending_by_category_all(client, monkeypatch):
+    monkeypatch.setattr(reports_api, "today", lambda: dt.date(2026, 4, 2))
+
+    body = client.get("/api/reports/spending-by-category", params={"range": "all"}).json()
+
+    assert body["period"]["kind"] == "all"
+    assert body["period"]["label"] == "all"
+    assert (body["period"]["date_from"], body["period"]["date_to"]) == ("2025-06-01", "2026-04-30")
+    assert body["total_cents"] == 25234 + 7999
+
+
 @pytest.mark.parametrize(
     "params",
-    [{}, {"year": 1899}, {"year": 2101}, {"year": 2026, "month": 0}, {"year": 2026, "month": 13}],
+    [
+        {},
+        {"year": 1899},
+        {"year": 2101},
+        {"year": 2026, "month": 0},
+        {"year": 2026, "month": 13},
+        {"year": 2026, "range": "all"},
+        {"range": "all", "month": 3},
+        {"month": 3},
+        {"range": "last12"},
+    ],
 )
 def test_spending_by_category_invalid(client, params):
     assert client.get("/api/reports/spending-by-category", params=params).status_code == 422
@@ -212,9 +233,46 @@ def test_category_by_month_uses_the_real_date_by_default(client):
     assert len(body["months"]) == 12
 
 
+def test_category_by_month_last12_ending_in_a_month(client):
+    body = client.get(
+        "/api/reports/category-by-month", params={"range": "last12", "end": "2026-02"}
+    ).json()
+
+    assert (body["months"][0], body["months"][-1]) == ("2025-03", "2026-02")
+    assert body["period"]["label"] == "2025-03 to 2026-02"
+    groceries = next(r for r in body["rows"] if r["category_name"] == "Groceries")
+    assert sum(groceries["line_counts"]) == 3  # T110, T101, S201
+    assert len(body["column_line_counts"]) == 12
+
+
+def test_category_by_month_all(client, monkeypatch):
+    monkeypatch.setattr(reports_api, "today", lambda: dt.date(2026, 3, 20))
+
+    body = client.get("/api/reports/category-by-month", params={"range": "all"}).json()
+
+    assert body["period"]["kind"] == "all"
+    assert (body["months"][0], body["months"][-1]) == ("2025-06", "2026-03")
+    assert body["grand_total_cents"] == 25234 + 7999
+    assert len(body["column_line_counts"]) == 10
+
+
 @pytest.mark.parametrize(
     "params",
-    [{}, {"year": 2026, "range": "last12"}, {"range": "last6"}, {"year": 1800}],
+    [
+        {},
+        {"year": 2026, "range": "last12"},
+        {"range": "last6"},
+        {"year": 1800},
+        {"year": 2026, "range": "all"},
+        {"year": 2026, "end": "2026-03"},
+        {"range": "all", "end": "2026-03"},
+        {"end": "2026-03"},
+        {"range": "last12", "end": "2026-13"},
+        {"range": "last12", "end": "2026-3"},
+        {"range": "last12", "end": "March"},
+        {"range": "last12", "end": "1899-12"},
+        {"range": "last12", "end": "2026-03-01"},
+    ],
 )
 def test_category_by_month_invalid(client, params):
     response = client.get("/api/reports/category-by-month", params=params)
@@ -259,6 +317,8 @@ READ_URLS = [
     "/api/transactions/export.csv",
     "/api/reports/spending-by-category?year=2026",
     "/api/reports/category-by-month?year=2026",
+    "/api/reports/spending-by-category?range=all",
+    "/api/reports/category-by-month?range=all",
 ]
 
 

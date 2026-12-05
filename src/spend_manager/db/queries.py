@@ -175,6 +175,14 @@ def iter_matching_lines(conn: sqlite3.Connection, f: LineFilter) -> Iterator[sql
         cursor.close()
 
 
+def transaction_date_bounds(conn: sqlite3.Connection) -> tuple[dt.date | None, dt.date | None]:
+    """Earliest and latest transaction date, or ``(None, None)`` when there are none."""
+    first, last = conn.execute("SELECT MIN(date), MAX(date) FROM spend_transaction").fetchone()
+    if first is None:
+        return None, None
+    return dt.date.fromisoformat(first), dt.date.fromisoformat(last)
+
+
 def spending_rows(
     conn: sqlite3.Connection, date_from: dt.date, date_to: dt.date, *, by_month: bool = False
 ) -> list[sqlite3.Row]:

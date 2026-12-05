@@ -9,8 +9,9 @@ from read_fixture import DINING, GROCERIES, HOUSEHOLD, build_read_db
 
 from spend_manager.api.models import TransactionFilter
 from spend_manager.db import queries
-from spend_manager.db.schema import open_read_db
+from spend_manager.db.schema import ensure_schema, open_db, open_read_db
 from spend_manager.services.reports import (
+    all_time,
     category_by_month,
     last_12_months,
     resolve_period,
@@ -66,6 +67,91 @@ class TestPeriods:
         assert period.date_from == dt.date.fromisoformat(first + "-01")
         assert period.date_to == date_to
         assert period.label == f"{first} to {last}"
+
+
+class TestAllTime:
+    def test_first_transaction_month_to_current_month(self, conn):
+        # Fixture dates run from 2025-06-01 (T110) to 2026-03-15 (T108).
+        period = all_time(conn, dt.date(2026, 5, 2))
+
+        assert (period.kind, period.label) == ("all", "all")
+        assert (period.date_from, period.date_to) == (dt.date(2025, 6, 1), dt.date(2026, 5, 31))
+        assert period.months == [
+            *(f"2025-{m:02d}" for m in range(6, 13)),
+            *(f"2026-{m:02d}" for m in range(1, 6)),
+        ]
+
+    def test_reaches_a_future_dated_transaction(self, conn):
+        # Today is before the last transaction month (R1).
+        period = all_time(conn, dt.date(2026, 1, 10))
+
+        assert period.date_to == dt.date(2026, 3, 31)
+        assert period.months[-1] == "2026-03"
+
+    def test_empty_database_is_the_current_month(self, tmp_path):
+        writer = open_db(tmp_path / "empty.db")
+        ensure_schema(writer)
+        writer.close()
+        empty = open_read_db(tmp_path / "empty.db")
+        try:
+            period = all_time(empty, dt.date(2024, 2, 10))
+            report = spending_by_category(empty, period)
+        finally:
+            empty.close()
+
+        assert (period.date_from, period.date_to) == (dt.date(2024, 2, 1), dt.date(2024, 2, 29))
+        assert period.months == ["2024-02"]
+        assert (report.rows, report.total_cents) == ([], 0)
+
+    def test_spending_covers_every_year(self, conn):
+        report = spending_by_category(conn, all_time(conn, TODAY))
+
+        assert report.total_cents == 25234 + 7999
+
+
+class TestLast12EndingInAMonth:
+    @pytest.mark.parametrize(
+        ("end", "first", "last"),
+        [
+            (dt.date(2026, 3, 1), "2025-04", "2026-03"),
+            (dt.date(2025, 1, 1), "2024-02", "2025-01"),
+        ],
+    )
+    def test_window(self, end, first, last):
+        period = last_12_months(end)
+
+        assert (period.months[0], period.months[-1]) == (first, last)
+
+
+def test_line_counts(conn):
+    report = category_by_month(conn, resolve_period(2026))
+    groceries = next(r for r in report.rows if r.category_id == GROCERIES)
+
+    # Jan: T101; Feb: S201; Mar: the refund T108.
+    assert groceries.line_counts == [1, 1, 1, *[0] * 9]
+    assert report.column_line_counts == [3, 3, 2, *[0] * 9]
+
+
+def test_month_that_nets_to_zero_has_lines(tmp_path):
+    path = build_read_db(tmp_path / "sm.db")
+    writer = open_db(path)
+    writer.execute(
+        "INSERT INTO spend_transaction (id, account_id, category_id, date, type, amount_cents,"
+        " is_split) VALUES (301, 1, ?, '2026-05-02', 'withdrawal', -700, 0),"
+        " (302, 1, ?, '2026-05-09', 'deposit', 700, 0)",
+        (DINING, DINING),
+    )
+    writer.commit()
+    writer.close()
+    reader = open_read_db(path)
+    try:
+        report = category_by_month(reader, resolve_period(2026))
+    finally:
+        reader.close()
+    dining = next(r for r in report.rows if r.category_id == DINING)
+
+    assert (dining.cells_cents[4], dining.line_counts[4]) == (0, 2)
+    assert dining.line_counts[5] == 0
 
 
 def test_spending_by_category_year(conn):
@@ -134,6 +220,7 @@ PERIODS = [
     resolve_period(2026, 2),
     resolve_period(2026, 3),
     last_12_months(TODAY),
+    last_12_months(dt.date(2025, 12, 1)),
 ]
 
 
@@ -164,8 +251,10 @@ def month_range(month):
     return period.date_from, period.date_to
 
 
-@pytest.mark.parametrize("period", PERIODS, ids=lambda p: p.label)
+@pytest.mark.parametrize("period", [*PERIODS, "all"], ids=lambda p: getattr(p, "label", p))
 def test_every_report_value_equals_its_drill_down_total(conn, period):
+    if period == "all":
+        period = all_time(conn, TODAY)
     spending = spending_by_category(conn, period)
     for row in spending.rows:
         expected = drill_down_total(conn, row.category_id, period.date_from, period.date_to)

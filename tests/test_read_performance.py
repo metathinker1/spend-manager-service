@@ -15,6 +15,7 @@ import pytest
 from spend_manager.api.models import TransactionFilter
 from spend_manager.db.schema import ensure_schema, open_db, open_read_db
 from spend_manager.services.reports import (
+    all_time,
     category_by_month,
     last_12_months,
     resolve_period,
@@ -124,4 +125,16 @@ def test_category_by_month(conn):
     report, seconds = timed(lambda: category_by_month(conn, last_12_months(dt.date(2026, 8, 21))))
 
     assert report.rows
+    assert seconds < LIMIT_SECONDS
+
+
+def test_all_time_reports(conn):
+    def both():
+        period = all_time(conn, dt.date(2026, 8, 21))
+        return spending_by_category(conn, period), category_by_month(conn, period)
+
+    (spending, matrix), seconds = timed(both)
+
+    assert len(matrix.months) == 156  # 2013-09 … 2026-08
+    assert spending.total_cents == matrix.grand_total_cents
     assert seconds < LIMIT_SECONDS

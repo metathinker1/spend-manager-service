@@ -59,6 +59,23 @@ def last_12_months(today: dt.date) -> Period:
     )
 
 
+def all_time(conn: sqlite3.Connection, today: dt.date) -> Period:
+    """The whole history (R1): first transaction month to the later of the
+    current month and the last transaction month; the current month alone
+    when there are no transactions (R2)."""
+    first, last = queries.transaction_date_bounds(conn)
+    start = (first or today).replace(day=1)
+    end = max(today, last) if last else today
+    count = (end.year - start.year) * 12 + end.month - start.month + 1
+    return Period(
+        kind="all",
+        date_from=start,
+        date_to=dt.date(end.year, end.month, calendar.monthrange(end.year, end.month)[1]),
+        label="all",
+        months=_months(start.year, start.month, count),
+    )
+
+
 def spending_by_category(conn: sqlite3.Connection, period: Period) -> SpendingByCategoryReport:
     rows = [
         SpendingRow(
@@ -77,28 +94,33 @@ def spending_by_category(conn: sqlite3.Connection, period: Period) -> SpendingBy
 
 def category_by_month(conn: sqlite3.Connection, period: Period) -> CategoryByMonthReport:
     column = {month: i for i, month in enumerate(period.months)}
-    cells: defaultdict[int | None, list[int]] = defaultdict(lambda: [0] * len(period.months))
+    size = len(period.months)
+    cells: defaultdict[int | None, list[int]] = defaultdict(lambda: [0] * size)
+    counts: defaultdict[int | None, list[int]] = defaultdict(lambda: [0] * size)
     names: dict[int | None, str] = {}
     for row in queries.spending_rows(conn, period.date_from, period.date_to, by_month=True):
         category_id = row["category_id"]
         cells[category_id][column[row["month"]]] += row["spending_cents"]
+        counts[category_id][column[row["month"]]] += row["line_count"]
         names[category_id] = row["category_name"] or UNCATEGORIZED
     rows = [
         MatrixRow(
             category_id=category_id,
             category_name=names[category_id],
             cells_cents=values,
+            line_counts=counts[category_id],
             total_cents=sum(values),
         )
         for category_id, values in cells.items()
     ]
     rows.sort(key=lambda r: _row_order(r.category_id, r.category_name, r.total_cents))
-    column_totals = [sum(r.cells_cents[i] for r in rows) for i in range(len(period.months))]
+    column_totals = [sum(r.cells_cents[i] for r in rows) for i in range(size)]
     return CategoryByMonthReport(
         period=period,
         months=period.months,
         rows=rows,
         column_totals_cents=column_totals,
+        column_line_counts=[sum(r.line_counts[i] for r in rows) for i in range(size)],
         grand_total_cents=sum(column_totals),
     )
 
