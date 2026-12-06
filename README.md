@@ -249,8 +249,8 @@ the reason. Money is integer cents (`*_cents`), dates `YYYY-MM-DD`, months
 | `GET /api/categories` | `[{id, name, type: income\|expense, is_hidden}]` |
 | `GET /api/transactions` | `TransactionPage` (one page of transactions with splits and a line summary) |
 | `GET /api/transactions/export.csv` | every matching line as CSV (no paging) |
-| `GET /api/reports/spending-by-category?year=Y[&month=M]` | expense spending per category for a month or year |
-| `GET /api/reports/category-by-month?year=Y` or `?range=last12` | expense spending per category and month (exactly one of the two) |
+| `GET /api/reports/spending-by-category?year=Y[&month=M]` or `?range=all` | expense spending per category for a month, a year or the whole history |
+| `GET /api/reports/category-by-month?year=Y`, `?range=last12[&end=YYYY-MM]` or `?range=all` | expense spending per category and month (exactly one of `year` and `range`) |
 | `GET /api/moneywell-snapshots` | `[{name, kind: folder\|zip, snapshot_date}]`, newest first; `404` if `MONEYWELL_STORE_ROOT` is missing |
 
 **Lines.** Filtering works on *lines*: a non-split transaction is one line,
@@ -283,8 +283,14 @@ spend-manager-ui, or `PATCH /api/categories/{id}`) to change it.
 uncategorized lines (income categories and transfers excluded), so refunds
 reduce it and a row can be negative. Rows are ordered by spending, highest
 first; the `Uncategorized` row (`category_id: null`) is always last.
-`range=last12` is the current month and the 11 before it. Month and year
-outside 1–12 / 1900–2100 → `422`.
+`range=last12` is the current month (or the `end` month, `YYYY-MM`) and the
+11 before it. `range=all` runs from the month of the first transaction to the
+current month, or to the month of the last transaction if that is later; with
+no transactions it is the current month. Category-by-month rows carry
+`line_counts` per month and the report carries `column_line_counts`, so a
+month with no lines can be told from one whose lines net to zero. Month and
+year outside 1–12 / 1900–2100, `month` without `year`, both or neither of
+`year` and `range`, or `end` without `range=last12` → `422`.
 
 **CSV.** Columns `date, account, payee, type, category, memo, amount,
 transaction_id, split_id, is_transfer`; `memo` is the split memo for split
@@ -296,6 +302,8 @@ them as formulas. The file is named
 ```bash
 curl 'http://127.0.0.1:8000/api/transactions?date_from=2026-08-01&date_to=2026-08-31&category_id=12&uncategorized=true'
 curl 'http://127.0.0.1:8000/api/reports/category-by-month?range=last12'
+curl 'http://127.0.0.1:8000/api/reports/category-by-month?range=last12&end=2026-03'
+curl 'http://127.0.0.1:8000/api/reports/spending-by-category?range=all'
 curl -OJ 'http://127.0.0.1:8000/api/transactions/export.csv?q=costco'
 ```
 

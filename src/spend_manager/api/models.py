@@ -125,7 +125,7 @@ class TransactionPage(BaseModel):
 
 
 class Period(BaseModel):
-    kind: Literal["month", "year", "last12"]
+    kind: Literal["month", "year", "last12", "all"]
     date_from: dt.date
     date_to: dt.date
     label: str
@@ -149,6 +149,9 @@ class MatrixRow(BaseModel):
     category_id: int | None = Field(description="null for the Uncategorized row.")
     category_name: str
     cells_cents: list[int] = Field(description="Spending per month, aligned to ``months``.")
+    line_counts: list[int] = Field(
+        description="Spending lines per month, aligned to ``months``; 0 means no lines."
+    )
     total_cents: int
 
 
@@ -157,6 +160,9 @@ class CategoryByMonthReport(BaseModel):
     months: list[str]
     rows: list[MatrixRow]
     column_totals_cents: list[int]
+    column_line_counts: list[int] = Field(
+        description="Spending lines per month over all rows, aligned to ``months``."
+    )
     grand_total_cents: int
 
 
