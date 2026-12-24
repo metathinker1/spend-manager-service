@@ -48,6 +48,9 @@ class MoneyWellStoreImportResponse(BaseModel):
     )
     warnings: list[str]
     backup: BackupStatus
+    payee_defaults_applied: int = Field(
+        description="New lines categorized by their payee's single default category."
+    )
 
 
 @router.post(
@@ -77,4 +80,5 @@ def create_moneywell_store_import(
         },
         warnings=summary.warnings,
         backup=BackupStatus(status=summary.backup.status, file=summary.backup.file),
+        payee_defaults_applied=summary.payee_defaults_applied,
     )

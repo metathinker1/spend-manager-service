@@ -54,6 +54,7 @@ def test_import_returns_201_with_summary(api):
         "transaction_split_tags",
     }
     assert len(body["warnings"]) == 2
+    assert body["payee_defaults_applied"] == 0
 
 
 def test_reimport_returns_skipped_counts(api):

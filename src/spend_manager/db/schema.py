@@ -3,7 +3,9 @@
 See Functional Design §2.2 (schema v1), §2.3 (schema management), CR-1
 (schema v2: ``category_line`` reporting view) and
 2026-11-03-transactions-inline-edit unit 1 FD §1.1 (schema v3: edit versions,
-change sets, edit history, ignored MoneyWell ids).
+change sets, edit history, ignored MoneyWell ids) and
+2026-12-24-payee-default-categories unit 1 FD §1.1 (schema v4: payee default
+categories).
 Migrations are plain DDL scripts applied in order; the applied version is
 recorded in ``schema_version`` so later features (e.g. bucket groups as
 ``category_group``) can be added as new migrations (NFR-9).
@@ -178,7 +180,27 @@ CREATE TABLE ignored_moneywell_id (
 )
 """
 
-MIGRATIONS: list[tuple[int, str]] = [(1, V1_DDL), (2, V2_DDL), (3, V3_DDL)]
+# v4: payee default categories (2026-12-24-payee-default-categories unit 1
+# FD §1.1). One entry per normalized payee key; an entry without categories
+# means "no default". Deleting a category or an entry removes its links.
+V4_DDL = """
+CREATE TABLE payee_default (
+    id            INTEGER PRIMARY KEY,
+    payee_key     TEXT NOT NULL UNIQUE,
+    display_name  TEXT NOT NULL,
+    created_at    TEXT NOT NULL,
+    updated_at    TEXT NOT NULL
+);
+
+CREATE TABLE payee_default_category (
+    payee_default_id  INTEGER NOT NULL REFERENCES payee_default (id) ON DELETE CASCADE,
+    category_id       INTEGER NOT NULL REFERENCES category (id) ON DELETE CASCADE,
+    PRIMARY KEY (payee_default_id, category_id)
+);
+CREATE INDEX ix_payee_default_category_category ON payee_default_category (category_id)
+"""
+
+MIGRATIONS: list[tuple[int, str]] = [(1, V1_DDL), (2, V2_DDL), (3, V3_DDL), (4, V4_DDL)]
 
 _SCHEMA_VERSION_DDL = """
 CREATE TABLE IF NOT EXISTS schema_version (

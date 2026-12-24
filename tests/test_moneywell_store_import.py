@@ -515,3 +515,125 @@ def test_reimport_after_tag_rename_and_field_edits(env):
     assert _query(
         settings, "SELECT payee, memo FROM spend_transaction WHERE moneywell_uid = 'TXN-2'"
     ) == [("Edited", "mine")]
+
+
+# --- Payee defaults (2026-12-24-payee-default-categories unit 1 FD IM-1..IM-5) -----------
+
+
+def _category_of(settings: Settings, uid: str) -> str | None:
+    rows = _query(
+        settings,
+        "SELECT c.name FROM spend_transaction t LEFT JOIN category c ON c.id = t.category_id"
+        f" WHERE t.moneywell_uid = '{uid}'",
+    )
+    return rows[0][0]
+
+
+def _add_defaults(settings: Settings, defaults: dict[str, list[str]]) -> None:
+    from spend_manager.api.models import PayeeDefaultCreate
+    from spend_manager.services import payee_defaults
+
+    conn = _edit_conn(settings)
+    try:
+        for name, bucket_uids in defaults.items():
+            ids = [_id(conn, "category", uid) for uid in bucket_uids]
+            payee_defaults.create_default(
+                conn, PayeeDefaultCreate(display_name=name, category_ids=ids)
+            )
+    finally:
+        conn.close()
+
+
+def test_import_applies_single_payee_defaults(env):
+    root, settings = env
+    store = default_store()
+    write_store(store, root / "V1")
+    first = import_store("V1", settings)
+    assert first.payee_defaults_applied == 0
+    _add_defaults(
+        settings,
+        {
+            "Gas Station": ["BKT-3"],
+            "Big Box": ["BKT-2", "BKT-3"],
+            "No Default": [],
+            "Card payment": ["BKT-2"],
+        },
+    )
+    add_transaction(store, 20, "TXN-20", ZAMOUNT=-40, ZPAYEE="GAS STATION #12")
+    add_transaction(store, 21, "TXN-21", ZAMOUNT=-41, ZBUCKET2=2, ZPAYEE="Gas Station 99")
+    add_transaction(store, 22, "TXN-22", ZAMOUNT=-42, ZPAYEE="Big Box")
+    add_transaction(store, 23, "TXN-23", ZAMOUNT=-43, ZPAYEE="No Default")
+    add_transaction(store, 24, "TXN-24", ZAMOUNT=-44, ZPAYEE="Gas Station")
+    add_transaction(store, 25, "SPL-25", ZAMOUNT=-44, ZSPLITPARENT=24, ZPAYEE="Gas Station")
+    add_transaction(store, 26, "TXN-26", ZAMOUNT=-46, ZPAYEE="Unknown Shop")
+    add_transaction(store, 27, "TXN-27", ZAMOUNT=-47, ZPAYEE=None)
+    write_store(store, root / "V2")
+
+    summary = import_store("V2", settings)
+
+    assert summary.payee_defaults_applied == 1
+    assert _category_of(settings, "TXN-20") == "Auto: Fuel"  # single default applied
+    assert _category_of(settings, "TXN-21") == "Groceries"  # MoneyWell's category kept
+    assert _category_of(settings, "TXN-22") is None  # several defaults: stored only
+    assert _category_of(settings, "TXN-23") is None  # no default
+    assert _category_of(settings, "TXN-24") is None  # split parent untouched
+    assert _query(
+        settings, "SELECT category_id FROM transaction_split WHERE moneywell_uid = 'SPL-25'"
+    ) == [(None,)]
+    assert _category_of(settings, "TXN-26") is None
+    assert _category_of(settings, "TXN-27") is None
+    assert _category_of(settings, "TXN-3") is None  # existing lines are never changed
+    assert _query(settings, "SELECT COUNT(*) FROM payee_default")[0] == (4,)  # no new entries
+
+
+def test_payee_default_rescues_line_of_deleted_category(env):
+    from spend_manager.services import catalog
+
+    root, settings = env
+    store = default_store()
+    store["buckets"].append(
+        {"Z_PK": 4, "ZUNIQUEID": "BKT-4", "ZNAME": "Dining", "ZTYPE": 2, "ZSEQUENCE": 3}
+    )
+    write_store(store, root / "V1")
+    import_store("V1", settings)
+    conn = _edit_conn(settings)
+    try:
+        catalog.delete_category(conn, _id(conn, "category", "BKT-4"))
+    finally:
+        conn.close()
+    _add_defaults(settings, {"Diner": ["BKT-2"]})
+    add_transaction(store, 30, "TXN-30", ZAMOUNT=-30, ZBUCKET2=4, ZPAYEE="DINER #5")
+    add_transaction(store, 31, "TXN-31", ZAMOUNT=-31, ZBUCKET2=4, ZPAYEE="Cafe")
+    write_store(store, root / "V2")
+
+    summary = import_store("V2", settings)
+
+    assert summary.payee_defaults_applied == 1
+    assert _category_of(settings, "TXN-30") == "Groceries"
+    assert _category_of(settings, "TXN-31") is None
+    assert (
+        "category 'Dining' was deleted in Spend Manager; 1 new line imported uncategorized"
+        in summary.warnings
+    )
+
+
+def test_failure_while_applying_defaults_rolls_back_the_import(env, monkeypatch):
+    from spend_manager.services import moneywell_store_import as module
+
+    root, settings = env
+    store = default_store()
+    write_store(store, root / "V1")
+    import_store("V1", settings)
+    _add_defaults(settings, {"Gas Station": ["BKT-3"]})
+    add_transaction(store, 20, "TXN-20", ZAMOUNT=-40, ZPAYEE="Gas Station")
+    write_store(store, root / "V2")
+    before = _table_counts(settings)
+
+    def boom(_payee):
+        raise RuntimeError("normalization failed")
+
+    monkeypatch.setattr(module, "payee_key", boom)
+    with pytest.raises(RuntimeError):
+        import_store("V2", settings)
+
+    assert _table_counts(settings) == before

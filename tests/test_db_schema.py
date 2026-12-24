@@ -28,6 +28,8 @@ EXPECTED_TABLES = {
     "transaction_split",
     "transaction_tag",
     "transaction_split_tag",
+    "payee_default",
+    "payee_default_category",
 }
 
 
@@ -299,7 +301,7 @@ def test_open_read_db_is_read_only_with_named_rows(tmp_path):
         conn.close()
 
 
-def test_v2_database_is_upgraded_to_v3(tmp_path, monkeypatch):
+def test_v2_database_is_upgraded_to_latest(tmp_path, monkeypatch):
     from spend_manager.db import schema
 
     conn = open_db(tmp_path / "v2.db")
@@ -317,12 +319,12 @@ def test_v2_database_is_upgraded_to_v3(tmp_path, monkeypatch):
         )
         monkeypatch.undo()
 
-        assert ensure_schema(conn) == 3
+        assert ensure_schema(conn) == 4
         assert conn.execute("SELECT version, updated_at FROM spend_transaction").fetchall() == [
             (1, None)
         ]
         assert conn.execute("SELECT updated_at FROM transaction_split").fetchall() == [(None,)]
-        assert ensure_schema(conn) == 3  # idempotent
+        assert ensure_schema(conn) == 4  # idempotent
     finally:
         conn.close()
 
@@ -351,7 +353,50 @@ def test_production_refuses_v2(tmp_path, monkeypatch):
         monkeypatch.setattr(schema, "MIGRATIONS", schema.MIGRATIONS[:2])
         ensure_schema(conn)
         monkeypatch.undo()
-        with pytest.raises(SchemaOutdatedError, match="production schema is v2, code requires v3"):
+        with pytest.raises(SchemaOutdatedError, match="production schema is v2, code requires v4"):
             require_current_schema(conn)
     finally:
         conn.close()
+
+
+def test_v3_database_is_upgraded_to_v4(tmp_path, monkeypatch):
+    from spend_manager.db import schema
+
+    conn = open_db(tmp_path / "v3.db")
+    try:
+        monkeypatch.setattr(schema, "MIGRATIONS", schema.MIGRATIONS[:3])
+        assert ensure_schema(conn) == 3
+        conn.execute("INSERT INTO category (id, name, type) VALUES (1, 'Food', 'expense')")
+        monkeypatch.undo()
+
+        assert ensure_schema(conn) == 4
+        assert conn.execute("SELECT COUNT(*) FROM payee_default").fetchone() == (0,)
+        assert conn.execute("SELECT name FROM category").fetchall() == [("Food",)]
+    finally:
+        conn.close()
+
+
+def test_v4_constraints_and_cascades(conn):
+    ensure_schema(conn)
+    conn.execute("INSERT INTO category (id, name, type) VALUES (1, 'Food', 'expense')")
+    conn.execute("INSERT INTO category (id, name, type) VALUES (2, 'Fuel', 'expense')")
+    conn.execute(
+        "INSERT INTO payee_default (id, payee_key, display_name, created_at, updated_at)"
+        " VALUES (1, 'costco', 'COSTCO', 'now', 'now')"
+    )
+    with pytest.raises(sqlite3.IntegrityError):  # one entry per key
+        conn.execute(
+            "INSERT INTO payee_default (payee_key, display_name, created_at, updated_at)"
+            " VALUES ('costco', 'Costco', 'now', 'now')"
+        )
+    conn.execute("INSERT INTO payee_default_category VALUES (1, 1)")
+    conn.execute("INSERT INTO payee_default_category VALUES (1, 2)")
+    with pytest.raises(sqlite3.IntegrityError):  # unknown category
+        conn.execute("INSERT INTO payee_default_category VALUES (1, 99)")
+
+    conn.execute("DELETE FROM category WHERE id = 1")
+    assert conn.execute("SELECT category_id FROM payee_default_category").fetchall() == [(2,)]
+    assert conn.execute("SELECT COUNT(*) FROM payee_default").fetchone() == (1,)
+
+    conn.execute("DELETE FROM payee_default WHERE id = 1")
+    assert conn.execute("SELECT COUNT(*) FROM payee_default_category").fetchone() == (0,)

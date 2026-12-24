@@ -340,14 +340,14 @@ def test_outdated_schema_is_500(make_client, tmp_path, url, caplog):
     db_path = tmp_path / "old.db"
     conn = open_db(db_path)
     ensure_schema(conn)
-    conn.execute("DELETE FROM schema_version WHERE version = 3")
+    conn.execute("DELETE FROM schema_version WHERE version = 4")
     conn.close()
     client, _ = make_client(db_path)
 
     response = client.get(url)
 
     assert response.status_code == 500
-    assert "code requires v3" in caplog.text
+    assert "code requires v4" in caplog.text
 
 
 def test_newer_schema_is_500(make_client, tmp_path):
