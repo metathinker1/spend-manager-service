@@ -25,6 +25,7 @@ from spend_manager.api.edits import router as edits_router
 from spend_manager.api.health import router as health_router
 from spend_manager.api.imports import router as imports_router
 from spend_manager.api.moneywell_store import router as moneywell_store_router
+from spend_manager.api.payee_defaults import router as payee_defaults_router
 from spend_manager.api.reference import router as reference_router
 from spend_manager.api.reports import router as reports_router
 from spend_manager.api.snapshots import router as snapshots_router
@@ -105,6 +106,7 @@ app.include_router(reports_router)
 app.include_router(snapshots_router)
 app.include_router(edits_router)
 app.include_router(catalog_router)
+app.include_router(payee_defaults_router)
 app.include_router(backups_router)
 
 

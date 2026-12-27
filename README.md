@@ -212,9 +212,51 @@ runs in a single database transaction. Any problem → nothing is written.
     "transaction_split_tags": {"inserted": 0, "skipped_existing": 0}
   },
   "warnings": ["486 non-transaction activities (favorites/scheduled) ignored"],
-  "backup": {"status": "created", "file": "spend_manager_production_20261022T143000Z.db.gz"}
+  "backup": {"status": "created", "file": "spend_manager_production_20261022T143000Z.db.gz"},
+  "payee_defaults_applied": 0
 }
 ```
+
+`payee_defaults_applied` counts new lines categorized by their payee's single
+default category (see [Payee default categories](#payee-default-categories)).
+
+### Payee default categories
+
+Default categories are stored per **payee key**, the payee text normalized so
+that variants of one payee match: lower-cased, `*` and the code after it
+removed, digits removed, other punctuation (except `&` and `'`) turned into
+spaces, spaces collapsed. `AMAZON PRIME*B94J7` and `Amazon Prime*Q1` are both
+`amazon prime`; `PAYPAL *XXXX 1234` is `paypal`. A payee with no letters left
+(e.g. `#1234`) is never matched. A payee has no default (no categories), a
+**single** default, or **several**.
+
+| Endpoint | Does |
+|---|---|
+| `GET /api/payee-defaults` | stored payees: `id`, `payee_key`, `display_name`, `category_ids`, `updated_at`, by display name |
+| `GET /api/payee-defaults/key?payee=` | `{payee, payee_key, existing_id}` — the key of a name and the entry already stored under it |
+| `GET /api/payee-defaults/initialize/preview` | defaults proposed from the transactions, compared with what is stored: `proposals` (status `new` or `changed`, current and proposed `category_ids`, `categorized_line_count`, `has_splits`), `new_count`, `changed_count`, `unchanged_count`. Changes nothing |
+| `POST /api/payee-defaults/initialize/apply` | `{payee_keys: [...]}` (1–5000): apply the proposals of these keys, recomputed on the server. Returns `{added, replaced, skipped}` |
+| `POST /api/payee-defaults` | add a payee: `{display_name, category_ids}`. `400` if its key is empty or already stored |
+| `PUT /api/payee-defaults/{id}` | replace its `category_ids` (`[]` = no default) |
+| `DELETE /api/payee-defaults/{id}` | delete the entry |
+
+**Initialization rules.** Lines are grouped by payee key (splits count under
+their transaction's payee). Hidden categories are ignored, and a payee needs at
+least **3** categorized lines. A payee with any split transaction gets the
+**union** of its categories; any other payee gets its **most common**
+category (a tie goes to the one used most recently). The display name is the
+payee spelling used by the most transactions. Entries without a proposal
+(e.g. added by hand) are never touched.
+
+**On import.** A new, non-split transaction that MoneyWell left uncategorized
+(or whose MoneyWell category was deleted in Spend Manager) gets its payee's
+default when the payee has exactly **one** default. Categorized lines, split
+transactions and lines already in the database are never changed, and imports
+never create or change payee defaults.
+
+Category ids must exist and may not be hidden (an entry keeps a category
+that was hidden later, and it still applies). Deleting a category removes it
+from every payee. Changes are not recorded in the edit history.
 
 ### `POST /imports/{year}/{month}` *(deprecated)*
 
@@ -378,13 +420,20 @@ name), `schema_version`, `required_schema_version`, `last_backup_at` and
 
 ## Spend Manager database
 
-Schema version 3 (`src/spend_manager/db/schema.py`), created or upgraded automatically on
+Schema version 4 (`src/spend_manager/db/schema.py`), created or upgraded automatically on
 the first import in development and tracked in `schema_version`; later changes are added as new
 migrations. Tables: `account`, `category`, `tag`, `spend_transaction`,
 `transaction_split`, `transaction_tag`, `transaction_split_tag`,
 `import_metadata` (bound MoneyWell budget id, first/last import time), and
 since v3 `change_set`, `edit_history` and `ignored_moneywell_id`
-(`spend_transaction.version` / `updated_at`, `transaction_split.updated_at`).
+(`spend_transaction.version` / `updated_at`, `transaction_split.updated_at`),
+and since v4 `payee_default` and `payee_default_category`.
+
+**Upgrading to v4 (payee default categories).** Same steps as below: with the
+service stopped, run `uv run spend-manager-db migrate --env production`
+(backs up first) and check `status` shows `schema 4 of 4`. A development
+database is migrated by `spend-manager-db migrate` or by the next import. No
+existing row changes; there are no payee defaults until you initialize them.
 
 **Upgrading to v3 (v0.4.0).** The service never migrates by itself, and reads
 and writes refuse a v2 database. With the service stopped:
@@ -463,7 +512,7 @@ Tests never use real financial data from the repo:
 
 Creating or deleting transactions, editing date / account / type / amount
 of a transaction, turning a split transaction back into an ordinary one,
-undo of category and tag changes, income reports, payee rules or automatic
-categorization, bucket groups, multiple budgets per database, updating or deleting imported
+undo of category and tag changes, income reports, applying payee defaults to
+lines already in the database, pattern-based payee rules, bucket groups, multiple budgets per database, updating or deleting imported
 records via re-import, authentication, Docker/deployment, a cloud-hosted
 database, encrypted or scheduled backups.

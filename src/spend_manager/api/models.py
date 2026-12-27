@@ -336,3 +336,67 @@ class BackupNowResult(BaseModel):
     status: Literal["created", "skipped_unchanged", "failed", "disabled"]
     file: str | None = None
     detail: str | None = None
+
+
+# --- Payee default categories (2026-12-24-payee-default-categories unit 1 FD §1.3) ---
+
+MAX_PAYEE_DEFAULT_CATEGORIES = 50
+MAX_INITIALIZE_KEYS = 5000
+
+PayeeName = Annotated[str, _name(MAX_PAYEE_LENGTH)]
+PayeeCategoryIds = Annotated[list[int], Field(max_length=MAX_PAYEE_DEFAULT_CATEGORIES)]
+
+
+class PayeeDefault(BaseModel):
+    id: int
+    payee_key: str = Field(description="Normalized payee text that transactions are matched by.")
+    display_name: str
+    category_ids: list[int] = Field(
+        description="Ascending. One = applied on import; none or several = stored only."
+    )
+    updated_at: str
+
+
+class PayeeDefaultCreate(BaseModel):
+    display_name: PayeeName
+    category_ids: PayeeCategoryIds = Field(default_factory=list)
+
+
+class PayeeDefaultUpdate(BaseModel):
+    category_ids: PayeeCategoryIds
+
+
+class PayeeKey(BaseModel):
+    payee: str
+    payee_key: str = Field(description='"" when the text has nothing to match on.')
+    existing_id: int | None = Field(description="Entry already stored under this key.")
+
+
+class PayeeDefaultProposal(BaseModel):
+    payee_key: str
+    display_name: str
+    status: Literal["new", "changed"]
+    entry_id: int | None
+    current_category_ids: list[int]
+    proposed_category_ids: list[int]
+    categorized_line_count: int
+    has_splits: bool
+
+
+class InitializePreview(BaseModel):
+    proposals: list[PayeeDefaultProposal] = Field(
+        description="New first, then changed; each by display name."
+    )
+    new_count: int
+    changed_count: int
+    unchanged_count: int
+
+
+class InitializeApply(BaseModel):
+    payee_keys: list[str] = Field(min_length=1, max_length=MAX_INITIALIZE_KEYS)
+
+
+class InitializeResult(BaseModel):
+    added: int
+    replaced: int
+    skipped: int = Field(description="Selected keys that were not (or no longer) proposed.")

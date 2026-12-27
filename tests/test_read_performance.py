@@ -138,3 +138,13 @@ def test_all_time_reports(conn):
     assert len(matrix.months) == 156  # 2013-09 … 2026-08
     assert spending.total_cents == matrix.grand_total_cents
     assert seconds < LIMIT_SECONDS
+
+
+def test_payee_default_preview(conn):
+    from spend_manager.services.payee_defaults import preview
+
+    # NFR-3 of payee-default-categories: under 2 s on today's data; this is ~10x.
+    result, seconds = timed(lambda: preview(conn))
+
+    assert result.new_count > 0
+    assert seconds < 2 * LIMIT_SECONDS
