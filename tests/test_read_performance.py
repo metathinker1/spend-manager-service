@@ -148,3 +148,22 @@ def test_payee_default_preview(conn):
 
     assert result.new_count > 0
     assert seconds < 2 * LIMIT_SECONDS
+
+
+def test_payee_filter_and_bulk_info(conn):
+    from spend_manager.api.models import LineFilterParams
+    from spend_manager.services.payee_bulk import bulk_info, list_payees
+
+    page, seconds = timed(
+        lambda: get_transaction_page(conn, TransactionFilter(payee_key=["payee"]))
+    )
+    assert page.total_transactions > 30_000  # digits are dropped, so every payee matches
+    assert seconds < LIMIT_SECONDS
+
+    info, seconds = timed(lambda: bulk_info(conn, LineFilterParams(payee_key=["payee"])))
+    assert info.covered
+    assert seconds < LIMIT_SECONDS
+
+    payees, seconds = timed(lambda: list_payees(conn))
+    assert len(payees) == 1
+    assert seconds < LIMIT_SECONDS

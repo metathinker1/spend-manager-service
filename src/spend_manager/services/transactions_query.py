@@ -47,8 +47,13 @@ def get_transaction_page(conn: sqlite3.Connection, f: TransactionFilter) -> Tran
 
 def load_row(conn: sqlite3.Connection, transaction_id: int) -> TransactionRow | None:
     """One transaction as the list shows it with no filter (every line matches)."""
-    rows = _load_rows(conn, [transaction_id], LineFilter(include_transfers=True))
+    rows = load_rows(conn, [transaction_id])
     return rows[0] if rows else None
+
+
+def load_rows(conn: sqlite3.Connection, transaction_ids: Sequence[int]) -> list[TransactionRow]:
+    """Several transactions as ``load_row`` gives them, newest first."""
+    return _load_rows(conn, transaction_ids, LineFilter(include_transfers=True))
 
 
 def _load_rows(

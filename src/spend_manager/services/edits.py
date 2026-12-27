@@ -13,12 +13,15 @@ import json
 import logging
 import sqlite3
 from collections import defaultdict
+from collections.abc import Iterable
 from dataclasses import dataclass, field
 
 from spend_manager.api.models import (
     BulkCategorize,
     BulkLine,
     BulkResult,
+    BulkSave,
+    BulkSaveResult,
     HistoryEntry,
     SaveResult,
     SplitEdit,
@@ -28,7 +31,7 @@ from spend_manager.api.models import (
 from spend_manager.db import writes as w
 from spend_manager.db.schema import utc_now_iso
 from spend_manager.exceptions import EditValidationError, NotFoundError, VersionConflictError
-from spend_manager.services.transactions_query import load_row
+from spend_manager.services.transactions_query import load_row, load_rows
 
 logger = logging.getLogger(__name__)
 
@@ -68,7 +71,13 @@ def save_transaction(
     return SaveResult(change_set_id=change_set_id, transaction=row)
 
 
-def _save(conn: sqlite3.Connection, transaction_id: int, edit: TransactionEdit) -> int | None:
+def _save(
+    conn: sqlite3.Connection,
+    transaction_id: int,
+    edit: TransactionEdit,
+    change_set_id: int | None = None,
+) -> int | None:
+    """Write one row edit; into ``change_set_id`` when given, else into a new change set."""
     txn = w.get_transaction(conn, transaction_id)
     if txn is None:
         raise NotFoundError(f"Transaction {transaction_id} not found")
@@ -137,7 +146,8 @@ def _save(conn: sqlite3.Connection, transaction_id: int, edit: TransactionEdit) 
     if not has_changes:
         return None
 
-    change_set_id = w.new_change_set(conn, "row_edit")
+    if change_set_id is None:
+        change_set_id = w.new_change_set(conn, "row_edit")
     now = utc_now_iso()
 
     def log(**kwargs) -> None:
@@ -328,13 +338,57 @@ def format_cents(cents: int) -> str:
     return f"{sign}${dollars:,}.{rest:02d}"
 
 
+# --- Several rows --------------------------------------------------------------------
+
+
+def save_uncategorized(conn: sqlite3.Connection, req: BulkSave) -> BulkSaveResult:
+    """Categorize or split several uncategorized transactions in one change set.
+
+    2026-12-26-bulk-categorize-by-payee unit 1 FD §3, BS-1..BS-5: all are
+    saved or none are, and every row follows the rules of ``save_transaction``.
+    """
+    ids = [item.transaction_id for item in req.items]
+    if len(set(ids)) != len(ids):
+        raise EditValidationError("A transaction is listed twice")
+    with w.write_transaction(conn):
+        transactions = w.get_transactions(conn, ids)
+        missing = sorted(set(ids) - set(transactions))
+        if missing:
+            raise NotFoundError(f"Transaction {missing[0]} not found")
+        conflicts = sorted(
+            item.transaction_id
+            for item in req.items
+            if (txn := transactions[item.transaction_id])["version"] != item.edit.expected_version
+            or txn["is_split"]
+            or txn["category_id"] is not None
+        )
+        if conflicts:
+            raise VersionConflictError(
+                f"{len(conflicts)} of the transactions were changed elsewhere. "
+                "Reload to see the latest values.",
+                conflicts,
+            )
+        change_set_id = w.new_change_set(conn, "row_edit")
+        for item in req.items:
+            if not item.edit.is_split and item.edit.category_id is None:
+                raise EditValidationError(
+                    f"Transaction {item.transaction_id}: choose a category or splits"
+                )
+            try:
+                _save(conn, item.transaction_id, item.edit, change_set_id)
+            except EditValidationError as exc:
+                raise EditValidationError(f"Transaction {item.transaction_id}: {exc}") from exc
+    logger.info("Change set %s (row_edit): transactions %s", change_set_id, sorted(ids))
+    return BulkSaveResult(change_set_id=change_set_id, transactions=load_rows(conn, ids))
+
+
 # --- Bulk categorize ------------------------------------------------------------------
 
 
 def bulk_categorize(conn: sqlite3.Connection, req: BulkCategorize) -> BulkResult:
     """Set one category on many lines in one change set (FD §2.2)."""
     with w.write_transaction(conn):
-        change_set_id, updated, transaction_ids = _bulk(conn, req)
+        change_set_id, updated, transaction_ids = categorize_lines(conn, req.category_id, req.lines)
     if change_set_id is not None:
         logger.info(
             "Change set %s (bulk_categorize): %d lines, transactions %s",
@@ -345,10 +399,17 @@ def bulk_categorize(conn: sqlite3.Connection, req: BulkCategorize) -> BulkResult
     return BulkResult(change_set_id=change_set_id, updated_lines=updated)
 
 
-def _bulk(conn: sqlite3.Connection, req: BulkCategorize) -> tuple[int | None, int, list[int]]:
+def categorize_lines(
+    conn: sqlite3.Connection, category_id: int | None, requested: Iterable[BulkLine]
+) -> tuple[int | None, int, list[int]]:
+    """Set one category on any number of lines, inside the caller's transaction.
+
+    Returns the change set (``None`` when nothing changed), the number of
+    changed lines and the changed transactions.
+    """
     # B5: duplicate lines are ignored (first occurrence kept, request order kept).
     unique: dict[tuple[int, int | None], BulkLine] = {}
-    for line in req.lines:
+    for line in requested:
         unique.setdefault((line.transaction_id, line.split_id), line)
     lines = list(unique.values())
 
@@ -370,8 +431,8 @@ def _bulk(conn: sqlite3.Connection, req: BulkCategorize) -> tuple[int | None, in
             "Reload to see the latest values.",
             conflicts,
         )
-    if req.category_id is not None:
-        _require_existing(conn, "category", {req.category_id}, "category")
+    if category_id is not None:
+        _require_existing(conn, "category", {category_id}, "category")
 
     splits = w.get_splits_by_id(conn, [line.split_id for line in lines if line.split_id])
     changes: list[tuple[int, int | None, int | None]] = []  # (transaction, split, old category)
@@ -392,7 +453,7 @@ def _bulk(conn: sqlite3.Connection, req: BulkCategorize) -> tuple[int | None, in
                     f"Split {line.split_id} doesn't belong to transaction {txn['id']}"
                 )
             current = split["category_id"]
-        if current != req.category_id:
+        if current != category_id:
             changes.append((line.transaction_id, line.split_id, current))
 
     if not changes:
@@ -401,10 +462,10 @@ def _bulk(conn: sqlite3.Connection, req: BulkCategorize) -> tuple[int | None, in
     now = utc_now_iso()
     for transaction_id, split_id, old in changes:
         if split_id is None:
-            w.update_transaction(conn, transaction_id, {"category_id": req.category_id})
+            w.update_transaction(conn, transaction_id, {"category_id": category_id})
             entity, entity_id = "transaction", transaction_id
         else:
-            w.update_split(conn, split_id, {"category_id": req.category_id}, now)
+            w.update_split(conn, split_id, {"category_id": category_id}, now)
             entity, entity_id = "split", split_id
         w.record(
             conn,
@@ -415,7 +476,7 @@ def _bulk(conn: sqlite3.Connection, req: BulkCategorize) -> tuple[int | None, in
             action="update",
             field="category_id",
             old=old,
-            new=req.category_id,
+            new=category_id,
         )
     changed = sorted({transaction_id for transaction_id, _, _ in changes})
     for transaction_id in changed:

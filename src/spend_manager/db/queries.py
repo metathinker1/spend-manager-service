@@ -42,6 +42,7 @@ class LineFilter:
     uncategorized: bool = False
     include_transfers: bool = False
     q: str | None = None
+    payee_keys: tuple[str, ...] = ()  # normalized, see services.payee_keys
 
 
 def line_predicate(f: LineFilter) -> tuple[str, list[object]]:
@@ -57,6 +58,10 @@ def line_predicate(f: LineFilter) -> tuple[str, list[object]]:
     if f.account_ids:
         clauses.append(f"l.account_id IN ({_placeholders(f.account_ids)})")
         params.extend(f.account_ids)
+    if f.payee_keys:
+        # payee_key() is registered on every connection by db.schema.
+        clauses.append(f"payee_key(l.payee) IN ({_placeholders(f.payee_keys)})")
+        params.extend(f.payee_keys)
     category_parts: list[str] = []
     if f.category_ids:
         category_parts.append(f"l.category_id IN ({_placeholders(f.category_ids)})")
@@ -106,6 +111,43 @@ def matching_transaction_ids(
         LIMIT ? OFFSET ?
     """
     return [row[0] for row in conn.execute(sql, [*params, limit, offset])]
+
+
+def covered_transactions(conn: sqlite3.Connection, f: LineFilter) -> list[sqlite3.Row]:
+    """Uncategorized, non-split transactions matching ``f``, in list order.
+
+    Rows carry ``id``, ``version`` and ``position``, the 0-based place in the
+    whole filtered list (the order of ``matching_transaction_ids``).
+    """
+    where, params = line_predicate(f)
+    sql = f"""
+        WITH listed AS (
+            SELECT o.id, ROW_NUMBER() OVER (ORDER BY o.date DESC, o.id DESC) - 1 AS position
+            FROM spend_transaction o
+            WHERE o.id IN (SELECT l.spend_transaction_id {LINE_FROM} WHERE {where})
+        )
+        SELECT t.id, t.version, x.position
+        FROM listed x JOIN spend_transaction t ON t.id = x.id
+        WHERE t.is_split = 0 AND t.category_id IS NULL
+        ORDER BY x.position
+    """
+    return conn.execute(sql, params).fetchall()
+
+
+def payee_usage(conn: sqlite3.Connection) -> list[sqlite3.Row]:
+    """One row per raw payee text: transactions, split ones and the latest one.
+
+    ``latest`` sorts by date, then transaction id.
+    """
+    return conn.execute(
+        """
+        SELECT payee, COUNT(*) AS transaction_count, SUM(is_split) AS split_count,
+               MAX(date || printf('%020d', id)) AS latest
+        FROM spend_transaction
+        WHERE payee IS NOT NULL
+        GROUP BY payee
+        """
+    ).fetchall()
 
 
 def load_transactions(conn: sqlite3.Connection, ids: Sequence[int]) -> list[sqlite3.Row]:
