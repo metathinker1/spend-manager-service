@@ -17,6 +17,7 @@ from spend_manager.db.queries import LineFilter
 
 MAX_FILTER_IDS = 100
 MAX_SEARCH_LENGTH = 100
+MAX_PAYEE_LENGTH = 200
 
 
 class LineFilterParams(BaseModel):
@@ -31,6 +32,11 @@ class LineFilterParams(BaseModel):
         default_factory=list,
         max_length=MAX_FILTER_IDS,
         description="Any of these categories (split lines use the split's category).",
+    )
+    payee_key: list[Annotated[str, Field(min_length=1, max_length=MAX_PAYEE_LENGTH)]] = Field(
+        default_factory=list,
+        max_length=MAX_FILTER_IDS,
+        description="Any of these payees, by normalized key (see GET /api/payees).",
     )
     uncategorized: bool = Field(default=False, description="Also match lines with no category.")
     include_transfers: bool = Field(
@@ -69,6 +75,7 @@ class LineFilterParams(BaseModel):
             uncategorized=self.uncategorized,
             include_transfers=self.include_transfers,
             q=self.q,
+            payee_keys=tuple(self.payee_key),
         )
 
 
@@ -189,7 +196,6 @@ class Snapshot(BaseModel):
 
 # --- Write API (2026-11-03-transactions-inline-edit unit 1 FD §1.3) -----------------
 
-MAX_PAYEE_LENGTH = 200
 MAX_MEMO_LENGTH = 500
 MAX_CATEGORY_NAME_LENGTH = 100
 MAX_TAG_NAME_LENGTH = 50
@@ -400,3 +406,68 @@ class InitializeResult(BaseModel):
     added: int
     replaced: int
     skipped: int = Field(description="Selected keys that were not (or no longer) proposed.")
+
+
+# --- Bulk categorize by payee (2026-12-26-bulk-categorize-by-payee unit 1 FD §2) ------
+
+
+class PayeeChoice(BaseModel):
+    payee_key: str = Field(description="Value for the payee_key filter.")
+    display_name: str
+    transaction_count: int
+
+
+class CoveredTransaction(BaseModel):
+    transaction_id: int
+    position: int = Field(description="0-based place in the whole filtered list.")
+
+
+class PayeeBulkInfo(BaseModel):
+    payee_key: str
+    display_name: str
+    kind: Literal["single_category", "split"] = Field(
+        description="split: at least 10% of the payee's transactions are split."
+    )
+    transaction_count: int = Field(description="All of the payee's transactions, unfiltered.")
+    split_transaction_count: int = Field(description="The split ones among them.")
+    default_category_ids: list[int] = Field(description="Ascending; empty without defaults.")
+    covered: list[CoveredTransaction] = Field(
+        description="Uncategorized, non-split transactions matching the filter, in list order."
+    )
+    covered_token: str = Field(description="Send back when categorizing; changes with `covered`.")
+
+
+class PayeeBulkCategorize(BaseModel):
+    filter: LineFilterParams = Field(description="Must name exactly one payee_key.")
+    category_id: int
+    covered_token: str = Field(max_length=100)
+    save_as_default: bool = Field(
+        default=False, description="Also make the category the payee's only default."
+    )
+
+    @field_validator("filter")
+    @classmethod
+    def _one_payee(cls, value: LineFilterParams) -> LineFilterParams:
+        if len(value.payee_key) != 1:
+            raise ValueError("exactly one payee_key is required")
+        return value
+
+
+class PayeeBulkCategorizeResult(BaseModel):
+    change_set_id: int
+    updated_transactions: int
+    default_saved: bool
+
+
+class BulkSaveItem(BaseModel):
+    transaction_id: int
+    edit: TransactionEdit
+
+
+class BulkSave(BaseModel):
+    items: list[BulkSaveItem] = Field(min_length=1, max_length=MAX_BULK_LINES)
+
+
+class BulkSaveResult(BaseModel):
+    change_set_id: int
+    transactions: list[TransactionRow]

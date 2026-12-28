@@ -23,6 +23,7 @@ from spend_manager.exceptions import (
     SchemaOutdatedError,
     SchemaVersionError,
 )
+from spend_manager.services.payee_keys import payee_key
 
 V1_DDL = """
 CREATE TABLE import_metadata (
@@ -240,6 +241,7 @@ def open_db(path: Path) -> sqlite3.Connection:
     conn = sqlite3.connect(path, timeout=BUSY_TIMEOUT_SECONDS, isolation_level=None)
     conn.execute("PRAGMA foreign_keys = ON")
     conn.execute("PRAGMA journal_mode = WAL")
+    _register_functions(conn)
     return conn
 
 
@@ -265,7 +267,19 @@ def open_read_db(path: Path) -> sqlite3.Connection:
         check_same_thread=False,
     )
     conn.row_factory = sqlite3.Row
+    _register_functions(conn)
     return conn
+
+
+def _register_functions(conn: sqlite3.Connection) -> None:
+    """Make ``payee_key(text)`` usable in queries (NULL gives NULL).
+
+    It is only for queries: a view, index or trigger using it would break
+    every other program that opens the database.
+    """
+    conn.create_function(
+        "payee_key", 1, lambda text: None if text is None else payee_key(text), deterministic=True
+    )
 
 
 def required_version() -> int:

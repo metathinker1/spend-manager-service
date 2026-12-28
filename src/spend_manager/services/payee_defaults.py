@@ -11,6 +11,7 @@ from __future__ import annotations
 import logging
 import sqlite3
 from collections import Counter, defaultdict
+from collections.abc import Mapping
 from dataclasses import dataclass, field
 
 from spend_manager.api.models import (
@@ -106,10 +107,14 @@ def compute_proposals(rows: list[tuple]) -> dict[str, Proposal]:
 
 def _display_name(group: _Group) -> str:
     """The raw payee used by the most transactions; tie -> most recent (IN-6)."""
-    return max(
-        group.payee_txns,
-        key=lambda p: (len(group.payee_txns[p]), group.payee_latest[p]),
+    return most_used_name(
+        {p: (len(txns), group.payee_latest[p]) for p, txns in group.payee_txns.items()}
     )
+
+
+def most_used_name(usage: Mapping[str, tuple]) -> str:
+    """The raw payee with the greatest ``(transactions, latest)`` (IN-6)."""
+    return max(usage, key=lambda payee: usage[payee])
 
 
 # --- Read ------------------------------------------------------------------------
@@ -226,6 +231,27 @@ def delete_default(conn: sqlite3.Connection, entry_id: int) -> None:
         _get(conn, entry_id)
         db.delete_entry(conn, entry_id)
     logger.info("Payee defaults: deleted %s", entry_id)
+
+
+def set_single_default(
+    conn: sqlite3.Connection, key: str, display_name: str, category_id: int
+) -> None:
+    """Make ``category_id`` the payee's only default, creating the entry if needed.
+
+    Runs inside the caller's transaction (2026-12-26-bulk-categorize-by-payee
+    unit 1 FD §3, SD-1 and SD-2).
+    """
+    entry = db.get_entry_by_key(conn, key)
+    _check_categories(conn, [category_id], keep=entry.category_ids if entry else ())
+    if entry is not None and entry.category_ids == (category_id,):
+        return
+    now = utc_now_iso()
+    if entry is None:
+        entry_id = db.insert_entry(conn, key, display_name, now)
+    else:
+        entry_id = entry.id
+        db.update_entry(conn, entry_id, now)
+    db.set_categories(conn, entry_id, [category_id])
 
 
 def _check_categories(

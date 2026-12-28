@@ -258,6 +258,25 @@ Category ids must exist and may not be hidden (an entry keeps a category
 that was hidden later, and it still applies). Deleting a category removes it
 from every payee. Changes are not recorded in the edit history.
 
+### Bulk categorize by payee
+
+Categorizes the uncategorized transactions of **one** payee. A transaction is
+*covered* when it matches the whole filter (on every page), is not split and
+has no category. Which update a payee gets depends on its **split share**, its
+split transactions divided by all its transactions, ignoring the filter: from
+**10%** on it is `split`, otherwise `single_category`.
+
+| Endpoint | Does |
+|---|---|
+| `GET /api/payees` | the payees found in transactions: `payee_key`, `display_name` (the stored payee's name, else the most used spelling), `transaction_count`, by name |
+| `GET /api/payee-bulk?payee_key=…&<filter>` | `kind`, `default_category_ids`, `covered` (each `transaction_id` with its 0-based `position` in the filtered list) and `covered_token`. Exactly one `payee_key`, else `422`; unknown payee `404` |
+| `POST /api/payee-bulk/categorize` | `{filter, category_id, covered_token, save_as_default}`: set the category on **all** covered transactions. `409` if they changed since the token was read; `400` for a `split` payee |
+| `POST /api/payee-bulk/save-transactions` | `{items: [{transaction_id, edit}]}` (1–200; `edit` as in `PUT /api/transactions/{id}`): categorize or split several uncategorized transactions. `409` with `transaction_ids` if any changed or is no longer uncategorized |
+
+Each `POST` saves everything or nothing, as one change set with one undo.
+`save_as_default` also makes the category the payee's **only** default,
+replacing any others; undo does not restore them.
+
 ### `POST /imports/{year}/{month}` *(deprecated)*
 
 Imports one month's MoneyWell **text export** (`RobBudget_{year}{month}_Details.txt`
@@ -304,6 +323,7 @@ each split of a split transaction is one line (the `category_line` view).
 | `date_from`, `date_to` | inclusive date range (each optional; `date_from` ≤ `date_to`) |
 | `account_id` (repeat) | any of these accounts |
 | `category_id` (repeat) | any of these categories (split lines use the split's category) |
+| `payee_key` (repeat) | any of these payees, by normalized key from `GET /api/payees` (splits use their transaction's payee) |
 | `uncategorized=true` | also lines with no category (OR with `category_id`) |
 | `include_transfers=true` | include **Transfer** lines (hidden by default) |
 | `q` | case-insensitive text in payee, transaction memo or split memo (≤ 100 characters; `%` and `_` are literal) |
@@ -512,7 +532,6 @@ Tests never use real financial data from the repo:
 
 Creating or deleting transactions, editing date / account / type / amount
 of a transaction, turning a split transaction back into an ordinary one,
-undo of category and tag changes, income reports, applying payee defaults to
-lines already in the database, pattern-based payee rules, bucket groups, multiple budgets per database, updating or deleting imported
+undo of category and tag changes, income reports, pattern-based payee rules, bucket groups, multiple budgets per database, updating or deleting imported
 records via re-import, authentication, Docker/deployment, a cloud-hosted
 database, encrypted or scheduled backups.
